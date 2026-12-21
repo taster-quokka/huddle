@@ -407,3 +407,41 @@ def test_resume_artifact_change_invalidates_review(tmp_path):
     assert second["agreed"] is True
     assert second["rerun_from"] == "review-1"
     assert second["calls"] == first["calls"] + 1
+
+
+def test_duplicate_staged_path_fails_clearly(tmp_path):
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": Worker(
+            name="maker", role="implement",
+            command="mkdir -p inputs; printf gen > inputs/report.txt; printf done",
+        ),
+        "review": script_worker("review", "AGREE"),
+    }
+    attachment = tmp_path / "report.txt"
+    attachment.write_text("reference")
+    result = run_pipeline("task", workers, tmp_path / "run", inputs=[attachment])
+    assert result["agreed"] is False
+    assert "staged path conflict" in result["worker_failed"]
+    assert "shared/inputs/report.txt" in result["worker_failed"]
+
+
+def test_input_resume_reports_rerun_from(tmp_path):
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "test -e shared/inputs/ref.txt && printf AGREE "
+                "|| printf 'NEEDS_INPUT: ref.txt'"
+            ),
+        ),
+    }
+    run_pipeline("task", workers, workdir)
+    ref = tmp_path / "ref.txt"; ref.write_text("reference")
+    second = run_pipeline("task", workers, workdir, inputs=[ref])
+    assert second["agreed"] is True
+    assert second["rerun_from"] == "review-1"
+    assert second["changed_inputs"] == ["input attached: ref.txt"]

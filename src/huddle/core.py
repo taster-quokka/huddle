@@ -100,6 +100,14 @@ def call_worker(
     scoping is enforced by the filesystem, not just the prompt.
     Empty output is a failure, not a result.
     """
+    destinations = [rel for _, rel in (shared_files or [])]
+    duplicates = sorted({d for d in destinations if destinations.count(d) > 1})
+    if duplicates:
+        raise WorkerFailed(
+            f"staged path conflict at {label}: "
+            + ", ".join(f"shared/{d}" for d in duplicates)
+            + " would receive two different files"
+        )
     workdir = role_dir(state.workdir, label)
     workdir.mkdir(parents=True, exist_ok=True)
     # Shared inputs are replaced wholesale, so stale files from an
@@ -331,6 +339,15 @@ def run_pipeline(
         "task": task, "run_id": saved["run_id"], "rounds": 0, "agreed": False,
     }
     changed_inputs: list[str] = []
+    if inputs and saved["stages"]:
+        impl_rounds = [
+            int(k.partition("-")[2]) for k in saved["stages"]
+            if k.startswith("implement-")
+        ]
+        result["rerun_from"] = f"review-{max(impl_rounds, default=1)}"
+        changed_inputs.append(
+            "input attached: " + ", ".join(Path(i).name for i in inputs)
+        )
 
     def order(label: str) -> tuple[int, int]:
         if label == "research":
