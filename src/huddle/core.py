@@ -313,8 +313,11 @@ def run_pipeline(
     for src in inputs or []:
         input_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, input_dir / Path(src).name)
+    # Attachments stage under shared/inputs/ so a same-named produced
+    # artifact (shared/report.txt) and reference (shared/inputs/report.txt)
+    # both arrive without colliding.
     input_files = [
-        (f, f.name) for f in sorted(input_dir.glob("*")) if f.is_file()
+        (f, f"inputs/{f.name}") for f in sorted(input_dir.glob("*")) if f.is_file()
     ] if input_dir.exists() else []
     if input_files:
         saved["inputs"] = [
@@ -401,10 +404,12 @@ def run_pipeline(
                 if f.is_file() and f.name not in ("brief.md", "out.md")
                 and "shared" not in f.relative_to(impl_dir).parts
             ]
+            # Manifest lists exactly what the reviewer receives,
+            # attachments included, at their staged paths.
             result["shared_to_review"] = [
                 {"path": rel,
                  "sha256": hashlib.sha256(src.read_bytes()).hexdigest()}
-                for src, rel in shared
+                for src, rel in shared + input_files
             ]
             prev_artifacts = shared
             review = stage(

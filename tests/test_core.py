@@ -311,7 +311,7 @@ def test_needs_input_resume_with_input_file_same_command(tmp_path):
         "review": Worker(
             name="checker", role="review",
             command=(
-                "test -e shared/source.csv && printf AGREE "
+                "test -e shared/inputs/source.csv && printf AGREE "
                 "|| printf 'NEEDS_INPUT: source.csv'"
             ),
         ),
@@ -326,3 +326,30 @@ def test_needs_input_resume_with_input_file_same_command(tmp_path):
     assert second["agreed"] is True
     assert second["run_id"] == first["run_id"]
     assert second["calls"] == 4
+
+
+def test_same_named_attachment_and_artifact_both_arrive(tmp_path):
+    import hashlib
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": Worker(
+            name="maker", role="implement",
+            command="printf generated > report.txt; printf done",
+        ),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "grep -qx generated shared/report.txt && "
+                "grep -qx reference shared/inputs/report.txt && printf AGREE "
+                "|| printf 'problem: collision'"
+            ),
+        ),
+    }
+    reference = tmp_path / "report.txt"
+    reference.write_text("reference")
+    result = run_pipeline("task", workers, workdir, inputs=[reference])
+    assert result["agreed"] is True
+    manifest = {e["path"]: e["sha256"] for e in result["shared_to_review"]}
+    assert manifest["report.txt"] == hashlib.sha256(b"generated").hexdigest()
+    assert manifest["inputs/report.txt"] == hashlib.sha256(b"reference").hexdigest()
