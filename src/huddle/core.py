@@ -89,7 +89,7 @@ def call_worker(
     state: RunState,
     budget: Budget,
     label: str,
-    shared_files: list[Path] | None = None,
+    shared_files: list[tuple[Path, str]] | None = None,
 ) -> str:
     """Run one worker with a brief file; return its output text.
 
@@ -100,8 +100,8 @@ def call_worker(
     """
     workdir = role_dir(state.workdir, label)
     workdir.mkdir(parents=True, exist_ok=True)
-    for src in shared_files or []:
-        dest = workdir / "shared" / src.name
+    for src, rel in shared_files or []:
+        dest = workdir / "shared" / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         if src.is_file():
             shutil.copy2(src, dest)
@@ -112,8 +112,8 @@ def call_worker(
     # Shared input files are part of the call's identity: if their
     # content changed, a cached verdict about the old content is stale.
     shared_fingerprint = "\0".join(
-        f"{src.name}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
-        for src in sorted(shared_files or [], key=lambda f: f.name)
+        f"{rel}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
+        for src, rel in sorted(shared_files or [], key=lambda pair: pair[1])
         if src.is_file()
     )
     cache_key = hashlib.sha256(
@@ -142,8 +142,8 @@ def call_worker(
     brief_path = sandbox / "brief.md"
     output_path = sandbox / "out.md"
     brief_path.write_text(brief, encoding="utf-8")
-    for src in shared_files or []:
-        dest = sandbox / "shared" / src.name
+    for src, rel in shared_files or []:
+        dest = sandbox / "shared" / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         if src.is_file():
             shutil.copy2(src, dest)
@@ -270,8 +270,17 @@ def run_pipeline(
 
             impl_dir = role_dir(workdir, f"implement-{round_no}")
             shared = [
-                f for f in sorted(impl_dir.rglob("*"))
+                (f, str(f.relative_to(impl_dir)))
+                for f in sorted(impl_dir.rglob("*"))
                 if f.is_file() and f.name not in ("brief.md", "out.md")
+                and "shared" not in f.relative_to(impl_dir).parts
+            ]
+            result["shared_to_review"] = [
+                {
+                    "path": rel,
+                    "sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
+                }
+                for src, rel in shared
             ]
             review = call_worker(
                 workers["review"],

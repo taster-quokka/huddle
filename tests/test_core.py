@@ -139,3 +139,28 @@ def test_review_cache_invalidated_when_shared_file_changes(tmp_path):
     )
     second = run_pipeline("task", workers, workdir, Budget(max_rounds=1))
     assert second["agreed"] is False
+
+
+def test_shared_artifacts_preserve_relative_paths(tmp_path):
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": Worker(
+            name="maker", role="implement",
+            command=(
+                "mkdir -p inputs outputs; printf before > inputs/report.txt; "
+                "printf after > outputs/report.txt; printf done"
+            ),
+        ),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "grep -qx before shared/inputs/report.txt && "
+                "grep -qx after shared/outputs/report.txt && printf AGREE "
+                "|| printf 'problem: pair missing'"
+            ),
+        ),
+    }
+    result = run_pipeline("task", workers, tmp_path / "run")
+    assert result["agreed"] is True
+    paths = {entry["path"] for entry in result["shared_to_review"]}
+    assert paths == {"inputs/report.txt", "outputs/report.txt"}
