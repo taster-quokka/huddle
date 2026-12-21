@@ -90,6 +90,7 @@ def call_worker(
     budget: Budget,
     label: str,
     shared_files: list[tuple[Path, str]] | None = None,
+    seed_files: list[tuple[Path, str]] | None = None,
 ) -> str:
     """Run one worker with a brief file; return its output text.
 
@@ -112,9 +113,12 @@ def call_worker(
     # Shared input files are part of the call's identity: if their
     # content changed, a cached verdict about the old content is stale.
     shared_fingerprint = "\0".join(
-        f"{rel}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
-        for src, rel in sorted(shared_files or [], key=lambda pair: pair[1])
-        if src.is_file()
+        [f"shared:{rel}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
+         for src, rel in sorted(shared_files or [], key=lambda pair: pair[1])
+         if src.is_file()]
+        + [f"seed:{rel}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
+           for src, rel in sorted(seed_files or [], key=lambda pair: pair[1])
+           if src.is_file()]
     )
     cache_key = hashlib.sha256(
         (worker.command + "\0" + brief + "\0" + shared_fingerprint).encode("utf-8")
@@ -147,8 +151,12 @@ def call_worker(
         dest.parent.mkdir(parents=True, exist_ok=True)
         if src.is_file():
             shutil.copy2(src, dest)
+    for src, rel in seed_files or []:
+        dest = sandbox / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_file():
+            shutil.copy2(src, dest)
     (workdir / "brief.md").write_text(brief, encoding="utf-8")
-    before = _snapshot(workdir)
 
     cmd = worker.command.format(
         brief=shlex.quote(str(brief_path)), output=shlex.quote(str(output_path))
@@ -209,7 +217,10 @@ def call_worker(
             shutil.copy2(f, dest)
     shutil.rmtree(sandbox, ignore_errors=True)
     after = _snapshot(workdir)
-    produced = {k: v for k, v in after.items() if before.get(k) != v}
+    produced = {
+        k: v for k, v in after.items()
+        if Path(k).parts[0] != "shared"
+    }
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(
         json.dumps({"output": output, "artifacts": produced}, ensure_ascii=False),
@@ -255,6 +266,7 @@ def run_pipeline(
         (workdir / "research.md").write_text(research, encoding="utf-8")
 
         feedback = ""
+        prev_artifacts: list[tuple[Path, str]] = []
         for round_no in range(1, budget.max_rounds + 1):
             result["rounds"] = round_no
             brief = (
@@ -262,9 +274,19 @@ def run_pipeline(
             )
             if feedback:
                 brief += f"\n# Reviewer objections to address\n{feedback}\n"
+            if prev_artifacts:
+                listing = "\n".join(f"- {rel}" for _, rel in prev_artifacts)
+                brief += (
+                    "\n# Previous implementation artifacts\n"
+                    "Your working directory already contains a copy of the "
+                    "previous round's outputs at these relative paths:\n"
+                    f"{listing}\nRevise them in place; keep unrelated "
+                    "files intact.\n"
+                )
             brief += "\nImplement the task. Report what you changed and how you verified it."
             impl = call_worker(
-                workers["implement"], brief, state, budget, f"implement-{round_no}"
+                workers["implement"], brief, state, budget, f"implement-{round_no}",
+                seed_files=prev_artifacts or None,
             )
             (workdir / "implementation.md").write_text(impl, encoding="utf-8")
 
@@ -282,6 +304,7 @@ def run_pipeline(
                 }
                 for src, rel in shared
             ]
+            prev_artifacts = shared
             review = call_worker(
                 workers["review"],
                 f"# Task\n{task}\n\n# Implementation report\n{impl}\n\n{REVIEW_RULE}",

@@ -164,3 +164,36 @@ def test_shared_artifacts_preserve_relative_paths(tmp_path):
     assert result["agreed"] is True
     paths = {entry["path"] for entry in result["shared_to_review"]}
     assert paths == {"inputs/report.txt", "outputs/report.txt"}
+
+
+def test_revision_round_seeded_with_previous_artifacts(tmp_path):
+    # Round 2 must start from round 1's outputs (private copy, relative
+    # paths preserved), revise only what review asked for, and leave
+    # both the companion file and round 1's artifacts untouched.
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": Worker(
+            name="maker", role="implement",
+            command=(
+                "if [ -f report.txt ]; then printf revised > report.txt; "
+                "printf 'revised the draft'; "
+                "else printf draft > report.txt; printf keep > companion.txt; "
+                "printf 'wrote the draft'; fi"
+            ),
+        ),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "grep -qx revised shared/report.txt && "
+                "grep -qx keep shared/companion.txt && printf AGREE "
+                "|| printf 'problem: report needs revision'"
+            ),
+        ),
+    }
+    workdir = tmp_path / "run"
+    result = run_pipeline("task", workers, workdir)
+    assert result["agreed"] is True
+    assert result["rounds"] == 2
+    assert (workdir / "roles" / "implement-1" / "report.txt").read_text() == "draft"
+    assert (workdir / "roles" / "implement-2" / "report.txt").read_text() == "revised"
+    assert (workdir / "roles" / "implement-2" / "companion.txt").read_text() == "keep"
