@@ -90,6 +90,40 @@ Editing a saved artifact or `research.md` while paused also works:
 on resume, huddle detects the change, keeps the completed work, and
 re-runs only the stages that read the changed input.
 
+## Rosters
+
+Save a participant combination once, then open a roundtable by name.
+Define rosters in `~/.huddle/config.json` (or pass `--config`):
+
+```json
+{
+  "rosters": {
+    "mixed-review": {
+      "rounds": 2,
+      "max_calls": 6,
+      "participants": [
+        {"id": "claude-seat", "worker": "claude"},
+        {"id": "codex-seat", "worker": "codex"},
+        {"id": "agy-seat", "worker": "agy"}
+      ]
+    }
+  }
+}
+```
+
+```bash
+huddle "compare the two designs" --roster mixed-review --workdir runs/design
+huddle "compare the two designs" --roster mixed-review --dry-run  # preview only
+```
+
+Seat IDs are unique per roster; the same model can hold two seats and
+keeps separate turns, artifacts, and cache. The run stores its actual
+participants and call limit, so editing or deleting the roster later
+does not change a paused run — `huddle resume runs/design` continues
+with the saved configuration. `result.json` records the roster name,
+participants with seat IDs, run ID, and status for other tools to link
+against. Direct `--roundtable agy,codex,claude` still works.
+
 ## Tests
 
 ```bash

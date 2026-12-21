@@ -754,7 +754,8 @@ def run_single(task, worker, workdir, budget=None, inputs=None,
 
 
 def run_roundtable(task, participants, workdir, budget=None, inputs=None,
-                   force_retry_unknown=False, allow_config_change=False):
+                   force_retry_unknown=False, allow_config_change=False,
+                   rounds=2, roster_name=None):
     """Peer roundtable: independent positions, then cross-examination.
 
     Every participant gets the identical brief each round; round two
@@ -776,8 +777,16 @@ def run_roundtable(task, participants, workdir, budget=None, inputs=None,
     state = RunState(task=task, workdir=workdir, calls=saved.get("calls", 0))
     (workdir / "task.md").write_text(task, encoding="utf-8")
     result = {"task": task, "run_id": saved["run_id"], "rounds": 0,
-              "agreed": False, "mode": "roundtable"}
+              "agreed": False, "mode": "roundtable",
+              "roster": roster_name or saved.get("roster")}
+    if roster_name:
+        saved["roster"] = roster_name
     input_files = _input_files(workdir, inputs)
+    result["participants"] = [
+        {"seat": name, "worker": w.name, "command": w.command}
+        for name, w in workers.items()
+    ]
+    result["max_calls"] = budget.max_calls
     try:
         positions = {}
         for name, worker in workers.items():
@@ -794,28 +803,34 @@ def run_roundtable(task, participants, workdir, budget=None, inputs=None,
             positions[name] = output
         result["rounds"] = 1
 
-        listing = "\n\n".join(
+        positions_listing = "\n\n".join(
             f"## {name}\n{text}" for name, text in positions.items()
         )
+        listing = positions_listing
         responses = {}
-        for name, worker in workers.items():
-            output, done = _run_stage(
-                saved, state, budget, f"round2-{name}", worker,
-                f"# Decision\n{task}\n\n# Positions\n{listing}\n\n"
-                "Challenge or improve another participant's proposal, "
-                "and state whether your own position changed and why. "
-                "Be concise.",
-                force_retry_unknown, shared_files=input_files,
+        for round_no in range(2, rounds + 1):
+            responses = {}
+            for name, worker in workers.items():
+                output, done = _run_stage(
+                    saved, state, budget, f"round{round_no}-{name}", worker,
+                    f"# Decision\n{task}\n\n# Positions\n{listing}\n\n"
+                    "Challenge or improve another participant's proposal, "
+                    "and state whether your own position changed and why. "
+                    "Be concise.",
+                    force_retry_unknown, shared_files=input_files,
+                )
+                if not done:
+                    result["status"] = saved["status"] = "waiting_input"
+                    result["needs_input"] = output.strip()[len("NEEDS_INPUT:"):].strip()
+                    return _finish(saved, state, result)
+                responses[name] = output
+            result["rounds"] = round_no
+            listing = "\n\n".join(
+                f"## {name}\n{text}" for name, text in responses.items()
             )
-            if not done:
-                result["status"] = saved["status"] = "waiting_input"
-                result["needs_input"] = output.strip()[len("NEEDS_INPUT:"):].strip()
-                return _finish(saved, state, result)
-            responses[name] = output
-        result["rounds"] = 2
 
         decision = (
-            f"# Decision brief\n\n{task}\n\n# Positions\n\n{listing}\n\n"
+            f"# Decision brief\n\n{task}\n\n# Positions\n\n{positions_listing}\n\n"
             "# Cross-examination\n\n"
             + "\n\n".join(f"## {n}\n{t}" for n, t in responses.items())
             + "\n\n# Next\n\nThe operator decides whether to adopt an "

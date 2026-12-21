@@ -168,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workdir", type=Path, default=Path("runs/latest"))
     parser.add_argument("--worker", help="single-worker mode: one preset or command")
     parser.add_argument("--roundtable", help="peer roundtable: comma-separated presets/commands")
+    parser.add_argument("--roster", help="named participant roster from config")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="show participants, rounds, and call limit without calling")
     parser.add_argument("--research", default="mock", help="worker preset or command")
     parser.add_argument("--implement", default="mock")
     parser.add_argument("--review", default="mock")
@@ -204,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     specified = any(
         flag in argv for flag in
         ("--research", "--implement", "--review", "--config",
-         "--max-calls", "--max-rounds", "--worker", "--roundtable")
+         "--max-calls", "--max-rounds", "--worker", "--roundtable", "--roster")
     )
     state_path = args.workdir / "state.json"
     saved_mode = None
@@ -219,6 +222,45 @@ def main(argv: list[str] | None = None) -> int:
         result = run_single(
             args.task, worker, args.workdir,
             budget if specified else None, **common,
+        )
+    elif args.roster:
+        cfg_path = args.config or (Path.home() / ".huddle" / "config.json")
+        rosters = {}
+        if cfg_path.exists():
+            rosters = load_config(cfg_path).get("rosters", {})
+        roster = rosters.get(args.roster)
+        if roster is None:
+            print(f"error: roster '{args.roster}' not found in {cfg_path}")
+            return 2
+        seats = [entry.get("id") for entry in roster.get("participants", [])]
+        if not seats or len(seats) != len(set(seats)) or None in seats:
+            print(f"error: roster '{args.roster}' has duplicate or missing seat IDs: {seats}")
+            return 2
+        participants = []
+        for entry in roster["participants"]:
+            spec = entry.get("worker")
+            if isinstance(spec, str):
+                participant = make_worker(entry["id"], spec)
+            else:
+                participant = Worker(role=entry["id"], **spec)
+            participant.name = entry["id"]
+            participants.append(participant)
+        rounds = int(roster.get("rounds", 2))
+        roster_budget = Budget(
+            max_calls=int(roster.get("max_calls", rounds * len(participants))),
+            max_rounds=rounds,
+        )
+        if "--max-calls" in argv:
+            roster_budget.max_calls = args.max_calls
+        print(f"roster: {args.roster}")
+        for participant in participants:
+            print(f"  {participant.name}: {participant.command}")
+        print(f"rounds: {rounds}  max calls: {roster_budget.max_calls}")
+        if args.dry_run:
+            return 0
+        result = run_roundtable(
+            args.task, participants, args.workdir, roster_budget,
+            rounds=rounds, roster_name=args.roster, **common,
         )
     elif args.roundtable or (not specified and saved_mode == "roundtable"):
         participants = None

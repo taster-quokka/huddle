@@ -547,3 +547,50 @@ def test_roundtable_duplicate_names_get_distinct_seats(tmp_path):
     ]
     result = run_roundtable("pick", participants, tmp_path / "run")
     assert result["calls"] == 6
+
+
+def test_roster_cli_and_resume_keeps_saved_participants(tmp_path):
+    import json as _json
+    from huddle.cli import main
+    config = tmp_path / "config.json"
+    config.write_text(_json.dumps({"rosters": {"mixed-review": {
+        "rounds": 2, "max_calls": 7,
+        "participants": [
+            {"id": "a", "worker": "test -e shared/inputs/ref.txt && printf A2 || printf 'NEEDS_INPUT: ref.txt'"},
+            {"id": "b", "worker": "printf B"},
+            {"id": "c", "worker": "printf B"},
+        ],
+    }}}))
+    workdir = tmp_path / "run"
+    assert main(["discuss", "--roster", "mixed-review", "--config", str(config),
+                 "--workdir", str(workdir), "--dry-run"]) == 0
+    assert not (workdir / "result.json").exists()
+    assert main(["discuss", "--roster", "mixed-review", "--config", str(config),
+                 "--workdir", str(workdir)]) == 1  # waiting_input
+    # Roster definition changes while paused; resume must keep the
+    # saved participants and remaining budget.
+    config.write_text(_json.dumps({"rosters": {}}))
+    ref = tmp_path / "ref.txt"; ref.write_text("reference")
+    assert main(["resume", str(workdir), "--input", str(ref)]) == 0
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["roster"] == "mixed-review"
+    assert [p["seat"] for p in result["participants"]] == ["a", "b", "c"]
+    assert result["status"] == "completed"
+    # Same model in two seats: separate artifacts.
+    assert (workdir / "roles" / "round1-b").exists()
+    assert (workdir / "roles" / "round1-c").exists()
+
+
+def test_roster_validation_calls_nothing(tmp_path):
+    import json as _json
+    from huddle.cli import main
+    config = tmp_path / "config.json"
+    config.write_text(_json.dumps({"rosters": {"dup": {"participants": [
+        {"id": "a", "worker": "printf A"}, {"id": "a", "worker": "printf B"},
+    ]}}}))
+    assert main(["x", "--roster", "dup", "--config", str(config),
+                 "--workdir", str(tmp_path / "r1")]) == 2
+    assert main(["x", "--roster", "missing", "--config", str(config),
+                 "--workdir", str(tmp_path / "r2")]) == 2
+    assert not (tmp_path / "r1" / "result.json").exists()
+    assert not (tmp_path / "r2" / "result.json").exists()
