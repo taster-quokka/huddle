@@ -330,17 +330,66 @@ def run_pipeline(
     result: dict = {
         "task": task, "run_id": saved["run_id"], "rounds": 0, "agreed": False,
     }
+    changed_inputs: list[str] = []
+
+    def order(label: str) -> tuple[int, int]:
+        if label == "research":
+            return (0, 0)
+        kind, _, num = label.partition("-")
+        return (int(num), 1 if kind == "implement" else 2)
+
+    def invalidate_from(label: str, reason: str) -> None:
+        for other in list(saved["stages"]):
+            if order(other) >= order(label):
+                del saved["stages"][other]
+        if "rerun_from" not in result:
+            result["rerun_from"] = label
+        changed_inputs.append(reason)
+
+    # Operator edits while paused: research.md / implementation.md are
+    # the visible stage outputs. Adopt an edited version as the new
+    # stage output and invalidate everything that read the old one.
+    for label, filename, downstream in (
+        ("research", "research.md", "implement-1"),
+    ):
+        done = saved["stages"].get(label)
+        visible = workdir / filename
+        if done and visible.exists():
+            edited = visible.read_text(encoding="utf-8")
+            if edited != done["output"]:
+                done["output"] = edited
+                invalidate_from(downstream, f"{filename} changed")
 
     def stage(label, worker, brief, **kwargs):
+        # Input fingerprint: the brief plus every staged/seeded file's
+        # path and hash. A completed stage is reused only while the
+        # inputs it actually read are unchanged.
+        fingerprint = hashlib.sha256(
+            (brief + "\0" + "\0".join(
+                f"{rel}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
+                for key in ("shared_files", "seed_files")
+                for src, rel in sorted(kwargs.get(key) or [], key=lambda p: p[1])
+                if src.is_file()
+            )).encode("utf-8")
+        ).hexdigest()
         done = saved["stages"].get(label)
         if done is not None:
             current = {
                 k: v for k, v in _snapshot(role_dir(workdir, label)).items()
                 if Path(k).parts[0] != "shared"
             }
-            if current == done.get("artifacts", {}):
+            if done.get("input_fingerprint") not in (None, fingerprint):
+                invalidate_from(label, f"inputs to {label} changed")
+            elif current != done.get("artifacts", {}):
+                # Artifacts edited while paused: adopt the new version
+                # and invalidate downstream verdicts about the old one.
+                done["artifacts"] = current
+                kind, _, num = label.partition("-")
+                downstream = f"review-{num}" if kind == "implement" else label
+                invalidate_from(downstream, f"{label} artifacts changed")
                 return done["output"]
-            del saved["stages"][label]  # artifacts changed: rerun stage
+            else:
+                return done["output"]
         if saved.get("attempt") == label and not force_retry_unknown:
             raise WorkerFailed(
                 f"unknown attempt at {label}: previous process ended "
@@ -361,7 +410,10 @@ def run_pipeline(
             k: v for k, v in _snapshot(role_dir(workdir, label)).items()
             if Path(k).parts[0] != "shared"
         }
-        saved["stages"][label] = {"output": output, "artifacts": artifacts}
+        saved["stages"][label] = {
+            "output": output, "artifacts": artifacts,
+            "input_fingerprint": fingerprint,
+        }
         saved["attempt"] = None
         _save_state(workdir, saved, state)
         return output
@@ -454,6 +506,8 @@ def run_pipeline(
     ):
         saved["status"] = "finished"
     result["status"] = saved.get("status", "running")
+    if changed_inputs:
+        result["changed_inputs"] = changed_inputs
     result["calls"] = state.calls
     result["seconds"] = round(time.time() - state.started_at, 1)
     _save_state(workdir, saved, state)

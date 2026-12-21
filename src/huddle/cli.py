@@ -49,6 +49,11 @@ def summarize(result: dict, workdir: Path) -> str:
         lines.append(f"result: stopped — {result['budget_exceeded']}")
     else:
         lines.append("result: finished without agreement")
+    if result.get("rerun_from"):
+        lines.append(
+            f"reran from {result['rerun_from']}: "
+            + "; ".join(result.get("changed_inputs", []))
+        )
     lines.append(f"artifacts: {workdir}")
     return "\n".join(lines)
 

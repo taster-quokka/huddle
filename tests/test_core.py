@@ -353,3 +353,57 @@ def test_same_named_attachment_and_artifact_both_arrive(tmp_path):
     manifest = {e["path"]: e["sha256"] for e in result["shared_to_review"]}
     assert manifest["report.txt"] == hashlib.sha256(b"generated").hexdigest()
     assert manifest["inputs/report.txt"] == hashlib.sha256(b"reference").hexdigest()
+
+
+def test_resume_reference_file_reruns_review_only(tmp_path):
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "test -e shared/inputs/ref.txt && printf AGREE "
+                "|| printf 'NEEDS_INPUT: ref.txt'"
+            ),
+        ),
+    }
+    first = run_pipeline("task", workers, workdir)
+    assert first["status"] == "waiting_input"
+    boom = Worker(name="boom", role="x", command="false", retries=0)
+    workers["research"] = boom
+    workers["implement"] = boom
+    ref = tmp_path / "ref.txt"; ref.write_text("reference")
+    second = run_pipeline("task", workers, workdir, inputs=[ref])
+    assert second["agreed"] is True
+    assert second["calls"] == first["calls"] + 1
+
+
+def test_resume_artifact_change_invalidates_review(tmp_path):
+    # Incomplete run, implement artifact edited while paused: review
+    # must judge the new version, not replay the old verdict.
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": Worker(
+            name="maker", role="implement",
+            command="printf v1 > draft.txt; printf done",
+        ),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "grep -qx v2 shared/draft.txt && printf AGREE "
+                "|| printf 'NEEDS_INPUT: v2 draft'"
+            ),
+        ),
+    }
+    first = run_pipeline("task", workers, workdir)
+    assert first["status"] == "waiting_input"
+    (workdir / "roles" / "implement-1" / "draft.txt").write_text("v2")
+    boom = Worker(name="boom", role="x", command="false", retries=0)
+    workers["research"] = boom
+    workers["implement"] = boom
+    second = run_pipeline("task", workers, workdir)
+    assert second["agreed"] is True
+    assert second["rerun_from"] == "review-1"
+    assert second["calls"] == first["calls"] + 1
