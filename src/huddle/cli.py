@@ -11,7 +11,7 @@ from .core import Budget, Worker, run_pipeline
 # Command templates for common subscription CLIs. Adjust to your install.
 # {brief} = brief file path, {output} = output file path.
 DEFAULT_COMMANDS = {
-    "codex": "codex exec < {brief}",
+    "codex": "codex exec --skip-git-repo-check < {brief}",
     "claude": "claude -p < {brief}",
     "agy": "agy -p \"$(cat {brief})\"",
     "mock": "cat {brief}",
@@ -40,6 +40,8 @@ def summarize(result: dict, workdir: Path) -> str:
         lines.append("result: reviewer agreed")
     elif result.get("stalled"):
         lines.append("result: stopped — same objections twice (no progress)")
+    elif result.get("worker_failed"):
+        lines.append(f"result: stopped — {result['worker_failed']}")
     elif result.get("budget_exceeded"):
         lines.append(f"result: stopped — {result['budget_exceeded']}")
     else:

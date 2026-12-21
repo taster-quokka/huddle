@@ -50,6 +50,13 @@ class BudgetExceeded(Exception):
     pass
 
 
+class WorkerFailed(Exception):
+    """A worker exited non-zero or timed out after retries.
+
+    The pipeline stops instead of feeding error text to the next role.
+    """
+
+
 def _check_budget(state: RunState, budget: Budget) -> None:
     if state.calls >= budget.max_calls:
         raise BudgetExceeded(f"call budget reached ({budget.max_calls})")
@@ -128,6 +135,8 @@ def call_worker(
         seconds=round(time.time() - started, 1),
         output_chars=len(output),
     )
+    if status != "ok":
+        raise WorkerFailed(f"{worker.name} ({label}) failed: {status}: {output[-500:]}")
     return output
 
 
@@ -198,6 +207,8 @@ def run_pipeline(
             feedback = review
     except BudgetExceeded as exc:
         result["budget_exceeded"] = str(exc)
+    except WorkerFailed as exc:
+        result["worker_failed"] = str(exc)
 
     result["calls"] = state.calls
     result["seconds"] = round(time.time() - state.started_at, 1)
