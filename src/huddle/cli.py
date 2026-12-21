@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .core import Budget, Worker, run_pipeline
+from .queue import add_task, default_queue_path, load_queue, save_queue
 
 # Command templates for common subscription CLIs. Adjust to your install.
 # {brief} = brief file path, {output} = output file path.
@@ -50,8 +51,67 @@ def summarize(result: dict, workdir: Path) -> str:
     return "\n".join(lines)
 
 
+def queue_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="huddle queue")
+    parser.add_argument("action", choices=["add", "list", "run"])
+    parser.add_argument("task", nargs="?", help="task text for add")
+    parser.add_argument("--queue", type=Path, default=default_queue_path())
+    parser.add_argument("--research", default="mock")
+    parser.add_argument("--implement", default="mock")
+    parser.add_argument("--review", default="mock")
+    parser.add_argument("--max-calls", type=int, default=12)
+    parser.add_argument("--max-rounds", type=int, default=3)
+    parser.add_argument("--workdir", type=Path, default=Path("runs"))
+    args = parser.parse_args(argv)
+
+    if args.action == "add":
+        if not args.task:
+            parser.error("add needs a task")
+        add_task(args.queue, args.task)
+        print(f"queued: {args.task}")
+        return 0
+
+    entries = load_queue(args.queue)
+    if args.action == "list":
+        for i, e in enumerate(entries):
+            print(f"{i}: [{e.get('status', 'pending')}] {e['task']}")
+        if not entries:
+            print("queue is empty")
+        return 0
+
+    # run: process pending tasks in order, record outcome per task
+    def make_worker(role: str, spec: str) -> Worker:
+        return Worker(name=spec, role=role, command=DEFAULT_COMMANDS.get(spec, spec))
+
+    workers = {
+        "research": make_worker("research", args.research),
+        "implement": make_worker("implement", args.implement),
+        "review": make_worker("review", args.review),
+    }
+    budget = Budget(max_calls=args.max_calls, max_rounds=args.max_rounds)
+    ran = 0
+    for i, entry in enumerate(entries):
+        if entry.get("status") != "pending":
+            continue
+        workdir = args.workdir / f"queue-{i}"
+        result = run_pipeline(entry["task"], workers, workdir, budget)
+        entry["status"] = "done" if result.get("agreed") else "finished"
+        entry["result"] = {
+            k: result.get(k) for k in ("agreed", "calls", "seconds", "rounds")
+        }
+        entry["workdir"] = str(workdir)
+        save_queue(args.queue, entries)
+        print(summarize(result, workdir))
+        ran += 1
+    if not ran:
+        print("no pending tasks")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "queue":
+        return queue_main(argv[1:])
     if argv and argv[0] == "detect":
         found = detect_workers()
         for name, path in found.items():
