@@ -487,3 +487,52 @@ def test_resume_rejects_silent_config_change(tmp_path):
         "task", other, workdir, Budget(max_calls=12), allow_config_change=True
     )
     assert forced["agreed"] is True
+
+
+def test_single_worker_pause_and_resume(tmp_path):
+    from huddle.core import run_single
+    workdir = tmp_path / "run"
+    worker = Worker(
+        name="solo", role="worker",
+        command=(
+            "test -e shared/inputs/ref.txt && printf 'checklist done' "
+            "|| printf 'NEEDS_INPUT: ref.txt'"
+        ),
+    )
+    first = run_single("draft a checklist", worker, workdir, Budget(max_calls=4))
+    assert first["status"] == "waiting_input"
+    assert first["calls"] == 1
+    ref = tmp_path / "ref.txt"; ref.write_text("reference")
+    second = run_single("draft a checklist", None, workdir, None, inputs=[ref])
+    assert second["status"] == "completed"
+    assert second["run_id"] == first["run_id"]
+    assert second["calls"] == 2
+
+
+def test_roundtable_two_rounds_six_calls(tmp_path):
+    from huddle.core import run_roundtable
+    def participant(name, position, response):
+        return Worker(
+            name=name, role=name,
+            command=(
+                f"grep -q Positions {{brief}} && printf '{response}' "
+                f"|| printf '{position}'"
+            ),
+        )
+    participants = [
+        participant("alpha", "alpha proposal", "alpha changed position"),
+        participant("beta", "beta proposal", "beta keeps objection"),
+        participant("gamma", "gamma proposal", "gamma agrees with alpha"),
+    ]
+    result = run_roundtable("pick an approach", participants, tmp_path / "run")
+    assert result["status"] == "completed"
+    assert result["calls"] == 6
+    assert result["rounds"] == 2
+    decision = (tmp_path / "run" / "decision.md").read_text()
+    assert "alpha changed position" in decision
+    assert "beta keeps objection" in decision
+    # Every round-two brief carried the same frozen positions.
+    for name in ("alpha", "beta", "gamma"):
+        brief = (tmp_path / "run" / "roles" / f"round2-{name}" / "brief.md").read_text()
+        for proposal in ("alpha proposal", "beta proposal", "gamma proposal"):
+            assert proposal in brief

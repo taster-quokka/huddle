@@ -6,7 +6,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .core import Budget, Worker, run_pipeline
+from .core import Budget, Worker, run_pipeline, run_roundtable, run_single
 from .queue import add_task, claim_next, complete_task, default_queue_path, load_queue
 
 # Command templates for common subscription CLIs. Adjust to your install.
@@ -39,6 +39,8 @@ def summarize(result: dict, workdir: Path) -> str:
     ]
     if result.get("agreed"):
         lines.append("result: reviewer agreed")
+    elif result.get("status") == "completed":
+        lines.append("result: completed")
     elif result.get("status") == "waiting_input":
         lines.append(f"result: waiting for input — {result.get('needs_input', '')}")
     elif result.get("stalled"):
@@ -164,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("task", help="task description")
     parser.add_argument("--config", type=Path, help="JSON config with workers/budget")
     parser.add_argument("--workdir", type=Path, default=Path("runs/latest"))
+    parser.add_argument("--worker", help="single-worker mode: one preset or command")
+    parser.add_argument("--roundtable", help="peer roundtable: comma-separated presets/commands")
     parser.add_argument("--research", default="mock", help="worker preset or command")
     parser.add_argument("--implement", default="mock")
     parser.add_argument("--review", default="mock")
@@ -200,15 +204,43 @@ def main(argv: list[str] | None = None) -> int:
     specified = any(
         flag in argv for flag in
         ("--research", "--implement", "--review", "--config",
-         "--max-calls", "--max-rounds")
+         "--max-calls", "--max-rounds", "--worker", "--roundtable")
     )
-    if not specified and (args.workdir / "state.json").exists():
-        workers_arg, budget_arg = None, None
+    state_path = args.workdir / "state.json"
+    saved_mode = None
+    if state_path.exists():
+        saved_mode = json.loads(state_path.read_text(encoding="utf-8")).get("mode")
+    common = dict(
+        force_retry_unknown=args.force_retry_unknown, inputs=args.input,
+        allow_config_change=args.override_config,
+    )
+    if args.worker or (not specified and saved_mode == "single"):
+        worker = make_worker("worker", args.worker) if args.worker else None
+        result = run_single(
+            args.task, worker, args.workdir,
+            budget if specified else None, **common,
+        )
+    elif args.roundtable or (not specified and saved_mode == "roundtable"):
+        participants = None
+        if args.roundtable:
+            participants = [
+                make_worker(name.strip(), name.strip())
+                for name in args.roundtable.split(",") if name.strip()
+            ]
+            for participant in participants:
+                participant.name = participant.role
+        result = run_roundtable(
+            args.task, participants, args.workdir,
+            budget if specified else None, **common,
+        )
     else:
-        workers_arg, budget_arg = workers, budget
-    result = run_pipeline(args.task, workers_arg, args.workdir, budget_arg, force_retry_unknown=args.force_retry_unknown, inputs=args.input, allow_config_change=args.override_config)
+        if not specified and state_path.exists():
+            workers_arg, budget_arg = None, None
+        else:
+            workers_arg, budget_arg = workers, budget
+        result = run_pipeline(args.task, workers_arg, args.workdir, budget_arg, **common)
     print(summarize(result, args.workdir))
-    return 0 if result.get("agreed") else 1
+    return 0 if result.get("agreed") or result.get("status") == "completed" else 1
 
 
 if __name__ == "__main__":

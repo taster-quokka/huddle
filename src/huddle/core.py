@@ -586,3 +586,246 @@ def run_pipeline(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return result
+
+
+def _mode_state(workdir: Path, task: str, mode: str) -> dict:
+    saved = _load_state(workdir, task)
+    if saved.get("status") in ("agreed", "stalled", "completed"):
+        saved = {
+            "run_id": uuid.uuid4().hex[:12], "task": task,
+            "status": "running", "calls": 0, "stages": {}, "attempt": None,
+        }
+    saved["mode"] = mode
+    return saved
+
+
+def _bind_config(saved, workers, budget, allow_config_change, workdir, task):
+    """Reuse saved workers/budget on resume; reject silent changes.
+
+    Returns (workers, budget, error_result_or_None).
+    """
+    def config_of(ws, b):
+        return {
+            "workers": {
+                role: {"name": w.name, "command": w.command,
+                       "timeout_secs": w.timeout_secs, "retries": w.retries}
+                for role, w in ws.items()
+            },
+            "budget": {"max_calls": b.max_calls, "max_seconds": b.max_seconds,
+                       "max_rounds": b.max_rounds},
+        }
+
+    saved_config = saved.get("config")
+    if workers is None and saved_config:
+        workers = {
+            role: Worker(role=role, **spec)
+            for role, spec in saved_config["workers"].items()
+        }
+    if budget is None and saved_config:
+        budget = Budget(**saved_config["budget"])
+    budget = budget or Budget()
+    if workers is None:
+        raise WorkerFailed("no worker configuration supplied or saved")
+    current = config_of(workers, budget)
+    if saved_config and saved["stages"] and current != saved_config \
+            and not allow_config_change:
+        result = {
+            "task": task, "run_id": saved["run_id"], "rounds": 0,
+            "agreed": False, "status": "config_changed",
+            "calls": saved.get("calls", 0), "seconds": 0.0,
+            "worker_failed": (
+                "worker configuration or budget differs from the paused "
+                "run; resume with the original settings or pass "
+                "--override-config to change them explicitly"
+            ),
+        }
+        (workdir / "result.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return workers, budget, result
+    saved["config"] = current
+    return workers, budget, None
+
+
+def _input_files(workdir: Path, inputs) -> list[tuple[Path, str]]:
+    input_dir = workdir / "inputs"
+    for src in inputs or []:
+        input_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, input_dir / Path(src).name)
+    if not input_dir.exists():
+        return []
+    return [
+        (f, f"inputs/{f.name}") for f in sorted(input_dir.glob("*")) if f.is_file()
+    ]
+
+
+def _run_stage(saved, state, budget, label, worker, brief,
+               force_retry_unknown, shared_files=None):
+    fingerprint = hashlib.sha256(
+        (brief + "\0" + "\0".join(
+            f"{rel}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
+            for src, rel in sorted(shared_files or [], key=lambda p: p[1])
+            if src.is_file()
+        )).encode("utf-8")
+    ).hexdigest()
+    done = saved["stages"].get(label)
+    if done is not None and done.get("input_fingerprint") in (None, fingerprint):
+        return done["output"], True
+    if saved.get("attempt") == label and not force_retry_unknown:
+        raise WorkerFailed(
+            f"unknown attempt at {label}: previous process ended mid-call; "
+            "check the worker, then resume with force_retry_unknown"
+        )
+    saved["attempt"] = label
+    _save_state(state.workdir, saved, state)
+    try:
+        output = call_worker(
+            worker, brief, state, budget, label, shared_files=shared_files
+        )
+    except (BudgetExceeded, WorkerFailed):
+        saved["attempt"] = None
+        _save_state(state.workdir, saved, state)
+        raise
+    saved["attempt"] = None
+    if output.strip().startswith("NEEDS_INPUT:"):
+        _save_state(state.workdir, saved, state)
+        return output, False
+    artifacts = {
+        k: v for k, v in _snapshot(role_dir(state.workdir, label)).items()
+        if Path(k).parts[0] != "shared"
+    }
+    saved["stages"][label] = {
+        "output": output, "artifacts": artifacts,
+        "input_fingerprint": fingerprint,
+    }
+    _save_state(state.workdir, saved, state)
+    return output, True
+
+
+def _finish(saved, state, result):
+    result["calls"] = state.calls
+    result["seconds"] = round(time.time() - state.started_at, 1)
+    _save_state(state.workdir, saved, state)
+    (state.workdir / "result.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return result
+
+
+def run_single(task, worker, workdir, budget=None, inputs=None,
+               force_retry_unknown=False, allow_config_change=False):
+    """One worker, one stage: artifacts, limits, and pause/resume,
+    without the research/review roles. Completion is not approval."""
+    workdir = workdir.resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    saved = _mode_state(workdir, task, "single")
+    workers = {"worker": worker} if worker is not None else None
+    workers, budget, error = _bind_config(
+        saved, workers, budget, allow_config_change, workdir, task
+    )
+    if error:
+        return error
+    state = RunState(task=task, workdir=workdir, calls=saved.get("calls", 0))
+    (workdir / "task.md").write_text(task, encoding="utf-8")
+    result = {"task": task, "run_id": saved["run_id"], "rounds": 1,
+              "agreed": False, "mode": "single"}
+    try:
+        output, done = _run_stage(
+            saved, state, budget, "worker", workers["worker"],
+            f"# Task\n{task}\n\nDo the task. If you cannot proceed without "
+            "missing material or a human decision, reply with one line "
+            "starting 'NEEDS_INPUT:' naming what is needed.",
+            force_retry_unknown, shared_files=_input_files(workdir, inputs),
+        )
+        (workdir / "output.md").write_text(output, encoding="utf-8")
+        if done:
+            result["status"] = saved["status"] = "completed"
+        else:
+            result["status"] = saved["status"] = "waiting_input"
+            result["needs_input"] = output.strip()[len("NEEDS_INPUT:"):].strip()
+    except BudgetExceeded as exc:
+        result["budget_exceeded"] = str(exc)
+        result["status"] = saved["status"] = "budget_exceeded"
+    except WorkerFailed as exc:
+        result["worker_failed"] = str(exc)
+        result["status"] = saved["status"] = "worker_failed"
+    return _finish(saved, state, result)
+
+
+def run_roundtable(task, participants, workdir, budget=None, inputs=None,
+                   force_retry_unknown=False, allow_config_change=False):
+    """Peer roundtable: independent positions, then cross-examination.
+
+    Every participant gets the identical brief each round; round two
+    sees the frozen, attributed set of round-one positions. The final
+    decision brief is compiled from the turns with no extra model call,
+    preserving minority views.
+    """
+    workdir = workdir.resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    saved = _mode_state(workdir, task, "roundtable")
+    workers = (
+        {w.name: w for w in participants} if participants is not None else None
+    )
+    workers, budget, error = _bind_config(
+        saved, workers, budget, allow_config_change, workdir, task
+    )
+    if error:
+        return error
+    state = RunState(task=task, workdir=workdir, calls=saved.get("calls", 0))
+    (workdir / "task.md").write_text(task, encoding="utf-8")
+    result = {"task": task, "run_id": saved["run_id"], "rounds": 0,
+              "agreed": False, "mode": "roundtable"}
+    input_files = _input_files(workdir, inputs)
+    try:
+        positions = {}
+        for name, worker in workers.items():
+            output, done = _run_stage(
+                saved, state, budget, f"round1-{name}", worker,
+                f"# Decision\n{task}\n\nState your proposal, its strongest "
+                "reason, and one uncertainty. Be concise.",
+                force_retry_unknown, shared_files=input_files,
+            )
+            if not done:
+                result["status"] = saved["status"] = "waiting_input"
+                result["needs_input"] = output.strip()[len("NEEDS_INPUT:"):].strip()
+                return _finish(saved, state, result)
+            positions[name] = output
+        result["rounds"] = 1
+
+        listing = "\n\n".join(
+            f"## {name}\n{text}" for name, text in positions.items()
+        )
+        responses = {}
+        for name, worker in workers.items():
+            output, done = _run_stage(
+                saved, state, budget, f"round2-{name}", worker,
+                f"# Decision\n{task}\n\n# Positions\n{listing}\n\n"
+                "Challenge or improve another participant's proposal, "
+                "and state whether your own position changed and why. "
+                "Be concise.",
+                force_retry_unknown, shared_files=input_files,
+            )
+            if not done:
+                result["status"] = saved["status"] = "waiting_input"
+                result["needs_input"] = output.strip()[len("NEEDS_INPUT:"):].strip()
+                return _finish(saved, state, result)
+            responses[name] = output
+        result["rounds"] = 2
+
+        decision = (
+            f"# Decision brief\n\n{task}\n\n# Positions\n\n{listing}\n\n"
+            "# Cross-examination\n\n"
+            + "\n\n".join(f"## {n}\n{t}" for n, t in responses.items())
+            + "\n\n# Next\n\nThe operator decides whether to adopt an "
+            "option; disagreements above are preserved as stated.\n"
+        )
+        (workdir / "decision.md").write_text(decision, encoding="utf-8")
+        result["status"] = saved["status"] = "completed"
+    except BudgetExceeded as exc:
+        result["budget_exceeded"] = str(exc)
+        result["status"] = saved["status"] = "budget_exceeded"
+    except WorkerFailed as exc:
+        result["worker_failed"] = str(exc)
+        result["status"] = saved["status"] = "worker_failed"
+    return _finish(saved, state, result)
