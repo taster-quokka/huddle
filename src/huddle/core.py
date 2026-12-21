@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,85 +66,154 @@ def _check_budget(state: RunState, budget: Budget) -> None:
         raise BudgetExceeded(f"time budget reached ({budget.max_seconds}s)")
 
 
+def _snapshot(directory: Path) -> dict[str, str]:
+    """Hash files in a worker's directory (its produced artifacts)."""
+    out = {}
+    if not directory.exists():
+        return out
+    for f in sorted(directory.rglob("*")):
+        if f.is_file() and f.name not in ("brief.md", "out.md"):
+            out[str(f.relative_to(directory))] = hashlib.sha256(
+                f.read_bytes()
+            ).hexdigest()
+    return out
+
+
+def role_dir(workdir: Path, label: str) -> Path:
+    return workdir / "roles" / label
+
+
 def call_worker(
-    worker: Worker, brief: str, state: RunState, budget: Budget, label: str
+    worker: Worker,
+    brief: str,
+    state: RunState,
+    budget: Budget,
+    label: str,
+    shared_files: list[Path] | None = None,
 ) -> str:
     """Run one worker with a brief file; return its output text.
 
-    The worker only ever sees the brief the conductor wrote for it —
-    never the full conversation. That is the main token saving.
+    The worker runs in its own directory containing only its brief and
+    any explicitly shared files — never the whole workdir, so role
+    scoping is enforced by the filesystem, not just the prompt.
+    Empty output is a failure, not a result.
     """
-    # Cache: identical brief + command never spends quota twice.
+    workdir = role_dir(state.workdir, label)
+    workdir.mkdir(parents=True, exist_ok=True)
+    for src in shared_files or []:
+        dest = workdir / "shared" / src.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_file():
+            shutil.copy2(src, dest)
+
+    # Cache: identical brief + command never spends quota twice, but a
+    # hit is only valid while the artifacts that call produced still
+    # exist unchanged. A deleted artifact forces a real rerun.
     cache_key = hashlib.sha256(
         (worker.command + "\0" + brief).encode("utf-8")
     ).hexdigest()
-    cache_path = state.workdir / ".cache" / f"{cache_key}.md"
+    cache_path = state.workdir / ".cache" / f"{cache_key}.json"
     if cache_path.exists():
-        output = cache_path.read_text(encoding="utf-8")
-        state.record(
-            worker=worker.name, role=worker.role, label=label,
-            status="cache-hit", seconds=0.0, output_chars=len(output),
-        )
-        return output
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        current = _snapshot(workdir)
+        if cached.get("output") and all(
+            current.get(name) == digest
+            for name, digest in cached.get("artifacts", {}).items()
+        ):
+            state.record(
+                worker=worker.name, role=worker.role, label=label,
+                status="cache-hit", seconds=0.0,
+                output_chars=len(cached["output"]),
+            )
+            return cached["output"]
 
     _check_budget(state, budget)
-    brief_path = state.workdir / f"brief-{label}.md"
-    output_path = state.workdir / f"out-{label}.md"
+    # Execute in a throwaway directory holding only the brief and any
+    # shared files, so other roles' artifacts are not reachable by
+    # relative path. Produced files are copied back afterwards.
+    sandbox = Path(tempfile.mkdtemp(prefix="huddle-"))
+    brief_path = sandbox / "brief.md"
+    output_path = sandbox / "out.md"
     brief_path.write_text(brief, encoding="utf-8")
+    for src in shared_files or []:
+        dest = sandbox / "shared" / src.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_file():
+            shutil.copy2(src, dest)
+    (workdir / "brief.md").write_text(brief, encoding="utf-8")
+    before = _snapshot(workdir)
 
     cmd = worker.command.format(
         brief=shlex.quote(str(brief_path)), output=shlex.quote(str(output_path))
     )
-    started = time.time()
     output, status = "", "not-run"
     for attempt in range(worker.retries + 1):
-        if attempt:
-            _check_budget(state, budget)
-            if output_path.exists():
-                output_path.unlink()
+        _check_budget(state, budget)
+        remaining = budget.max_seconds - (time.time() - state.started_at)
+        if remaining <= 0:
+            raise BudgetExceeded(f"time budget reached ({budget.max_seconds}s)")
+        if output_path.exists():
+            output_path.unlink()
         state.calls += 1
+        started = time.time()
         try:
             proc = subprocess.run(
                 cmd,
                 shell=True,
                 capture_output=True,
                 text=True,
-                timeout=worker.timeout_secs,
-                cwd=state.workdir,
+                timeout=min(worker.timeout_secs, remaining),
+                cwd=sandbox,
             )
             output = ""
             if output_path.exists():
                 output = output_path.read_text(encoding="utf-8").strip()
             if not output:
                 output = proc.stdout.strip()
-            status = "ok" if proc.returncode == 0 else f"exit {proc.returncode}"
-            if proc.returncode != 0 and proc.stderr.strip():
-                output = output or proc.stderr.strip()[-2000:]
+            if proc.returncode != 0:
+                status = f"exit {proc.returncode}"
+                if proc.stderr.strip():
+                    output = output or proc.stderr.strip()[-2000:]
+            elif not output:
+                status = "empty-output"
+            else:
+                status = "ok"
         except subprocess.TimeoutExpired:
             output, status = "", "timeout"
-        if status == "ok" and output:
+        state.record(
+            worker=worker.name,
+            role=worker.role,
+            label=label,
+            attempt=attempt + 1,
+            status=status,
+            seconds=round(time.time() - started, 1),
+            output_chars=len(output),
+        )
+        if status == "ok":
             break
 
-    if status == "ok" and output:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(output, encoding="utf-8")
-
-    state.record(
-        worker=worker.name,
-        role=worker.role,
-        label=label,
-        status=status,
-        seconds=round(time.time() - started, 1),
-        output_chars=len(output),
-    )
     if status != "ok":
         raise WorkerFailed(f"{worker.name} ({label}) failed: {status}: {output[-500:]}")
+
+    for f in sorted(sandbox.rglob("*")):
+        if f.is_file() and f.name not in ("brief.md", "out.md"):
+            dest = workdir / f.relative_to(sandbox)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dest)
+    shutil.rmtree(sandbox, ignore_errors=True)
+    after = _snapshot(workdir)
+    produced = {k: v for k, v in after.items() if before.get(k) != v}
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps({"output": output, "artifacts": produced}, ensure_ascii=False),
+        encoding="utf-8",
+    )
     return output
 
 
 REVIEW_RULE = (
-    "Review rule: if you agree, reply with exactly one line starting with "
-    "'AGREE'. Otherwise list only concrete problems, each with evidence. "
+    "Review rule: if you agree, reply with exactly one line: AGREE. "
+    "Otherwise list only concrete problems, each with evidence. "
     "Do not restate or summarize the work."
 )
 
@@ -159,6 +230,7 @@ def run_pipeline(
     Returns a summary dict; all artifacts stay in workdir.
     """
     budget = budget or Budget()
+    workdir = workdir.resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     state = RunState(task=task, workdir=workdir)
     (workdir / "task.md").write_text(task, encoding="utf-8")
@@ -189,15 +261,21 @@ def run_pipeline(
             )
             (workdir / "implementation.md").write_text(impl, encoding="utf-8")
 
+            impl_dir = role_dir(workdir, f"implement-{round_no}")
+            shared = [
+                f for f in sorted(impl_dir.rglob("*"))
+                if f.is_file() and f.name not in ("brief.md", "out.md")
+            ]
             review = call_worker(
                 workers["review"],
                 f"# Task\n{task}\n\n# Implementation report\n{impl}\n\n{REVIEW_RULE}",
                 state,
                 budget,
                 f"review-{round_no}",
+                shared_files=shared,
             )
             (workdir / f"review-{round_no}.md").write_text(review, encoding="utf-8")
-            if review.strip().upper().startswith("AGREE"):
+            if review.strip() == "AGREE":
                 result["agreed"] = True
                 break
             if review.strip() == feedback.strip():

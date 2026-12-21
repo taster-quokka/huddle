@@ -54,5 +54,61 @@ def test_brief_is_role_scoped(tmp_path):
         "review": script_worker("review", "AGREE"),
     }
     run_pipeline("task", workers, tmp_path / "run")
-    review_brief = (tmp_path / "run" / "brief-review-1.md").read_text()
+    review_brief = (tmp_path / "run" / "roles" / "review-1" / "brief.md").read_text()
     assert "SECRET-RESEARCH" not in review_brief
+
+
+def test_agreement_not_reached_is_not_agree(tmp_path):
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": script_worker("review", "AGREEMENT NOT REACHED"),
+    }
+    result = run_pipeline("task", workers, tmp_path / "run", Budget(max_rounds=1))
+    assert result["agreed"] is False
+
+
+def test_empty_output_fails(tmp_path):
+    workers = {
+        "research": Worker(name="empty", role="research", command="true", retries=0),
+        "implement": script_worker("implement", "done"),
+        "review": script_worker("review", "AGREE"),
+    }
+    result = run_pipeline("task", workers, tmp_path / "run")
+    assert "worker_failed" in result
+    assert "empty-output" in result["worker_failed"]
+
+
+def test_reviewer_cannot_read_research_file(tmp_path):
+    workers = {
+        "research": script_worker("research", "SECRET-RESEARCH"),
+        "implement": script_worker("implement", "done"),
+        "review": Worker(
+            name="peek", role="review",
+            command="cat ../../research.md 2>/dev/null || printf AGREE",
+        ),
+    }
+    result = run_pipeline("task", workers, tmp_path / "run")
+    review = (tmp_path / "run" / "review-1.md").read_text()
+    assert "SECRET-RESEARCH" not in review
+    assert result["agreed"] is True
+
+
+def test_cache_invalidated_when_artifact_deleted(tmp_path):
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": Worker(
+            name="maker", role="implement",
+            command="printf made > artifact.txt; printf done",
+        ),
+        "review": script_worker("review", "AGREE"),
+    }
+    workdir = tmp_path / "run"
+    first = run_pipeline("task", workers, workdir)
+    assert first["calls"] == 3
+    artifact = workdir / "roles" / "implement-1" / "artifact.txt"
+    assert artifact.exists()
+    artifact.unlink()
+    second = run_pipeline("task", workers, workdir)
+    assert second["calls"] >= 1  # implement reran instead of cache replay
+    assert artifact.exists()

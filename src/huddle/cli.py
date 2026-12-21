@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .core import Budget, Worker, run_pipeline
-from .queue import add_task, default_queue_path, load_queue, save_queue
+from .queue import add_task, claim_next, complete_task, default_queue_path, load_queue
 
 # Command templates for common subscription CLIs. Adjust to your install.
 # {brief} = brief file path, {output} = output file path.
@@ -79,7 +79,8 @@ def queue_main(argv: list[str]) -> int:
             print("queue is empty")
         return 0
 
-    # run: process pending tasks in order, record outcome per task
+    # run: claim tasks atomically so overlapping runners and
+    # concurrent submissions cannot lose or duplicate work
     def make_worker(role: str, spec: str) -> Worker:
         return Worker(name=spec, role=role, command=DEFAULT_COMMANDS.get(spec, spec))
 
@@ -89,24 +90,39 @@ def queue_main(argv: list[str]) -> int:
         "review": make_worker("review", args.review),
     }
     budget = Budget(max_calls=args.max_calls, max_rounds=args.max_rounds)
-    ran = 0
-    for i, entry in enumerate(entries):
-        if entry.get("status") != "pending":
-            continue
-        workdir = args.workdir / f"queue-{i}"
+    ran = failed = 0
+    while True:
+        entry = claim_next(args.queue)
+        if entry is None:
+            break
+        workdir = (args.workdir / f"queue-{entry['id']}").resolve()
         result = run_pipeline(entry["task"], workers, workdir, budget)
-        entry["status"] = "done" if result.get("agreed") else "finished"
-        entry["result"] = {
-            k: result.get(k) for k in ("agreed", "calls", "seconds", "rounds")
-        }
-        entry["workdir"] = str(workdir)
-        save_queue(args.queue, entries)
+        if result.get("agreed"):
+            status = "done"
+        elif result.get("worker_failed") or result.get("budget_exceeded"):
+            status = "failed"
+            failed += 1
+        else:
+            status = "finished"
+            failed += 1
+        complete_task(
+            args.queue,
+            entry["id"],
+            entry["claim"],
+            status,
+            {
+                "result": {
+                    k: result.get(k)
+                    for k in ("agreed", "calls", "seconds", "rounds")
+                },
+                "workdir": str(workdir),
+            },
+        )
         print(summarize(result, workdir))
         ran += 1
     if not ran:
         print("no pending tasks")
-    return 0
-
+    return 1 if failed else 0
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
