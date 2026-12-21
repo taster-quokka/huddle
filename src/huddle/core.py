@@ -101,6 +101,9 @@ def call_worker(
     """
     workdir = role_dir(state.workdir, label)
     workdir.mkdir(parents=True, exist_ok=True)
+    # Shared inputs are replaced wholesale, so stale files from an
+    # earlier run in the same workdir cannot leak into this call.
+    shutil.rmtree(workdir / "shared", ignore_errors=True)
     for src, rel in shared_files or []:
         dest = workdir / "shared" / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -126,11 +129,11 @@ def call_worker(
     cache_path = state.workdir / ".cache" / f"{cache_key}.json"
     if cache_path.exists():
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
-        current = _snapshot(workdir)
-        if cached.get("output") and all(
-            current.get(name) == digest
-            for name, digest in cached.get("artifacts", {}).items()
-        ):
+        current = {
+            k: v for k, v in _snapshot(workdir).items()
+            if Path(k).parts[0] != "shared"
+        }
+        if cached.get("output") and current == cached.get("artifacts", {}):
             state.record(
                 worker=worker.name, role=worker.role, label=label,
                 status="cache-hit", seconds=0.0,
@@ -210,6 +213,16 @@ def call_worker(
     if status != "ok":
         raise WorkerFailed(f"{worker.name} ({label}) failed: {status}: {output[-500:]}")
 
+    # Publish the sandbox as a replacement snapshot: files the worker
+    # deleted (including seeded ones) disappear from the persisted
+    # round directory too, instead of surviving from an earlier run.
+    for child in workdir.iterdir():
+        if child.name == "brief.md":
+            continue
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
     for f in sorted(sandbox.rglob("*")):
         if f.is_file() and f.name not in ("brief.md", "out.md"):
             dest = workdir / f.relative_to(sandbox)

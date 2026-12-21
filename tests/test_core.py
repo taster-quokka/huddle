@@ -197,3 +197,46 @@ def test_revision_round_seeded_with_previous_artifacts(tmp_path):
     assert (workdir / "roles" / "implement-1" / "report.txt").read_text() == "draft"
     assert (workdir / "roles" / "implement-2" / "report.txt").read_text() == "revised"
     assert (workdir / "roles" / "implement-2" / "companion.txt").read_text() == "keep"
+
+
+def test_deletion_propagates_in_reused_workdir(tmp_path):
+    # Run 1 keeps obsolete.txt in round 2; run 2 (same workdir) deletes
+    # it. The persisted round-2 snapshot and shared_to_review must not
+    # resurrect it, while round 1 keeps it.
+    def workers(round2_cmd):
+        return {
+            "research": script_worker("research", "findings"),
+            "implement": Worker(
+                name="maker", role="implement",
+                command=(
+                    "if grep -q objections {brief}; then " + round2_cmd +
+                    "; else printf draft > draft.txt; printf old > obsolete.txt; "
+                    "printf 'round one'; fi"
+                ),
+            ),
+            "review": Worker(
+                name="checker", role="review",
+                command=(
+                    "if test -e shared/obsolete.txt; then "
+                    "printf 'problem: obsolete present'; else printf AGREE; fi"
+                ),
+            ),
+        }
+
+    workdir = tmp_path / "run"
+    first = run_pipeline(
+        "task", workers("printf draft2 > draft.txt; printf 'round two'"),
+        workdir, Budget(max_rounds=2),
+    )
+    assert (workdir / "roles" / "implement-2" / "obsolete.txt").exists()
+
+    second = run_pipeline(
+        "task",
+        workers("printf draft2 > draft.txt; rm obsolete.txt; printf 'round two'"),
+        workdir, Budget(max_rounds=2),
+    )
+    assert second["agreed"] is True
+    assert not (workdir / "roles" / "implement-2" / "obsolete.txt").exists()
+    assert (workdir / "roles" / "implement-1" / "obsolete.txt").exists()
+    paths = {e["path"] for e in second["shared_to_review"]}
+    assert "obsolete.txt" not in paths
