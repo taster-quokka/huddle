@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import shlex
@@ -284,7 +285,7 @@ def _save_state(workdir: Path, saved: dict, state: RunState) -> None:
     )
 
 
-def run_pipeline(
+def _run_pipeline_impl(
     task: str,
     workers: dict[str, Worker] | None,
     workdir: Path,
@@ -713,7 +714,7 @@ def _finish(saved, state, result):
     return result
 
 
-def run_single(task, worker, workdir, budget=None, inputs=None,
+def _run_single_impl(task, worker, workdir, budget=None, inputs=None,
                force_retry_unknown=False, allow_config_change=False):
     """One worker, one stage: artifacts, limits, and pause/resume,
     without the research/review roles. Completion is not approval."""
@@ -753,7 +754,7 @@ def run_single(task, worker, workdir, budget=None, inputs=None,
     return _finish(saved, state, result)
 
 
-def run_roundtable(task, participants, workdir, budget=None, inputs=None,
+def _run_roundtable_impl(task, participants, workdir, budget=None, inputs=None,
                    force_retry_unknown=False, allow_config_change=False,
                    rounds=None, roster_name=None):
     """Peer roundtable: independent positions, then cross-examination.
@@ -879,3 +880,34 @@ def run_roundtable(task, participants, workdir, budget=None, inputs=None,
         result["worker_failed"] = str(exc)
         result["status"] = saved["status"] = "worker_failed"
     return _finish(saved, state, result)
+
+
+def _with_workdir_lock(impl):
+    """One active mutating operation per workdir; a concurrent run or
+    resume gets a clear busy result instead of double-calling workers."""
+    def wrapper(task, *args, **kwargs):
+        workdir = Path(kwargs.get("workdir") or args[1]).resolve() \
+            if len(args) > 1 or "workdir" in kwargs else None
+        # run_pipeline(task, workers, workdir, ...); single/roundtable
+        # (task, worker-or-participants, workdir, ...)
+        workdir.mkdir(parents=True, exist_ok=True)
+        lock_path = workdir / ".huddle.lock"
+        handle = lock_path.open("a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return {"task": task, "status": "busy", "calls": 0,
+                    "agreed": False,
+                    "busy": "another huddle operation is active in this workdir"}
+        try:
+            return impl(task, *args, **kwargs)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            handle.close()
+    return wrapper
+
+
+run_pipeline = _with_workdir_lock(_run_pipeline_impl)
+run_single = _with_workdir_lock(_run_single_impl)
+run_roundtable = _with_workdir_lock(_run_roundtable_impl)

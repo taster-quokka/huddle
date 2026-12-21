@@ -43,6 +43,8 @@ def summarize(result: dict, workdir: Path) -> str:
         lines.append("result: completed")
     elif result.get("status") == "waiting_input":
         lines.append(f"result: waiting for input — {result.get('needs_input', '')}")
+    elif result.get("status") == "busy":
+        lines.append("result: busy — another huddle operation is active in this workdir")
     elif result.get("stalled"):
         lines.append("result: stopped — same objections twice (no progress)")
     elif result.get("worker_failed"):
@@ -249,6 +251,30 @@ def main(argv: list[str] | None = None) -> int:
         force_retry_unknown=args.force_retry_unknown, inputs=args.input,
         allow_config_change=args.override_config,
     )
+    if args.dry_run and not args.roster:
+        # Preview guarantee: zero worker calls, no run-state changes,
+        # for every mode.
+        if args.worker:
+            print(f"mode: single\n  worker: {make_worker('worker', args.worker).command}")
+        elif args.roundtable:
+            print("mode: roundtable")
+            for raw in args.roundtable.split(","):
+                if raw.strip():
+                    print(f"  {raw.strip()}: {make_worker(raw.strip(), raw.strip()).command}")
+            print("rounds: 2")
+        elif state_path.exists():
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            print(f"mode: resume ({saved.get('mode')})")
+            print(f"  run: {saved.get('run_id')}  status: {saved.get('status')}"
+                  f"  calls so far: {saved.get('calls')}")
+            for name, spec in (saved.get("config") or {}).get("workers", {}).items():
+                print(f"  {name}: {spec.get('command')}")
+        else:
+            print("mode: pipeline")
+            for role, worker in workers.items():
+                print(f"  {role}: {worker.command}")
+        print(f"max calls: {budget.max_calls}")
+        return 0
     if args.worker or (not specified and saved_mode == "single"):
         worker = make_worker("worker", args.worker) if args.worker else None
         result = run_single(

@@ -653,3 +653,37 @@ def test_decision_brief_keeps_intermediate_rounds(tmp_path):
     assert main(["decide", str(workdir), "adopt option A"]) == 0
     assert _json.loads((workdir / "result.json").read_text())["operator_decision"] == "adopt option A"
     assert "adopt option A" in (workdir / "decision.md").read_text()
+
+
+def test_dry_run_calls_nothing_any_mode(tmp_path):
+    from huddle.cli import main
+    log = tmp_path / "calls.log"
+    fixture = f"echo called >> {log}; printf ok"
+    for argv in (
+        ["t", "--worker", fixture],
+        ["t", "--roundtable", f"{fixture},{fixture}"],
+        ["t", "--research", fixture, "--implement", fixture, "--review", fixture],
+    ):
+        workdir = tmp_path / f"run{len(list(tmp_path.iterdir()))}"
+        assert main([*argv, "--workdir", str(workdir), "--dry-run"]) == 0
+        assert not (workdir / "state.json").exists()
+    assert not log.exists()
+
+
+def test_concurrent_resume_is_busy(tmp_path):
+    import fcntl
+    from huddle.cli import main
+    workdir = tmp_path / "run"
+    assert main(["t", "--worker", "printf 'NEEDS_INPUT: x'",
+                 "--workdir", str(workdir)]) == 1
+    # Hold the workdir lock as a concurrent operation would.
+    handle = (workdir / ".huddle.lock").open("a+")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        assert main(["resume", str(workdir)]) == 1
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+    import json as _json
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["calls"] == 1  # busy attempt made no call
