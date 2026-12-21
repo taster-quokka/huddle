@@ -755,7 +755,7 @@ def run_single(task, worker, workdir, budget=None, inputs=None,
 
 def run_roundtable(task, participants, workdir, budget=None, inputs=None,
                    force_retry_unknown=False, allow_config_change=False,
-                   rounds=2, roster_name=None):
+                   rounds=None, roster_name=None):
     """Peer roundtable: independent positions, then cross-examination.
 
     Every participant gets the identical brief each round; round two
@@ -781,6 +781,9 @@ def run_roundtable(task, participants, workdir, budget=None, inputs=None,
               "roster": roster_name or saved.get("roster")}
     if roster_name:
         saved["roster"] = roster_name
+    if rounds is None:
+        rounds = saved.get("rounds", 2)
+    saved["rounds"] = rounds
     input_files = _input_files(workdir, inputs)
     result["participants"] = [
         {"seat": name, "worker": w.name, "command": w.command}

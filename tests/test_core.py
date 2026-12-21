@@ -594,3 +594,27 @@ def test_roster_validation_calls_nothing(tmp_path):
                  "--workdir", str(tmp_path / "r2")]) == 2
     assert not (tmp_path / "r1" / "result.json").exists()
     assert not (tmp_path / "r2" / "result.json").exists()
+
+
+def test_roster_round_count_preserved_on_resume(tmp_path):
+    import json as _json
+    from huddle.cli import main
+    config = tmp_path / "config.json"
+    config.write_text(_json.dumps({"rosters": {"trio": {
+        "rounds": 3, "max_calls": 10,
+        "participants": [
+            {"id": "a", "worker": "test -e shared/inputs/ref.txt && printf A || printf 'NEEDS_INPUT: ref.txt'"},
+            {"id": "b", "worker": "printf B-$(md5sum {brief} | cut -c1-6)"},
+            {"id": "c", "worker": "printf C-$(md5sum {brief} | cut -c1-6)"},
+        ],
+    }}}))
+    workdir = tmp_path / "run"
+    assert main(["discuss", "--roster", "trio", "--config", str(config),
+                 "--workdir", str(workdir)]) == 1
+    config.write_text(_json.dumps({"rosters": {}}))
+    ref = tmp_path / "ref.txt"; ref.write_text("reference")
+    assert main(["resume", str(workdir), "--input", str(ref)]) == 0
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["rounds"] == 3
+    assert result["calls"] == 10
+    assert (workdir / "roles" / "round3-a").exists()
