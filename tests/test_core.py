@@ -618,3 +618,38 @@ def test_roster_round_count_preserved_on_resume(tmp_path):
     assert result["rounds"] == 3
     assert result["calls"] == 10
     assert (workdir / "roles" / "round3-a").exists()
+
+
+def test_decision_brief_keeps_intermediate_rounds(tmp_path):
+    import json as _json
+    from huddle.cli import main
+    # Fixture: round 2 (brief contains Positions) raises a unique
+    # objection; round 3 (brief contains that objection) moves on.
+    script = (
+        "if grep -q 'unclear criteria objection' {brief}; then printf 'final view'; "
+        "elif grep -q '# Positions' {brief}; then printf 'unclear criteria objection'; "
+        "else printf 'initial view'; fi"
+    )
+    config = tmp_path / "config.json"
+    config.write_text(_json.dumps({"rosters": {"trio": {
+        "rounds": 3, "max_calls": 9,
+        "participants": [{"id": s, "worker": script} for s in "abc"],
+    }}}))
+    workdir = tmp_path / "run"
+    assert main(["discuss", "--roster", "trio", "--config", str(config),
+                 "--workdir", str(workdir)]) == 0
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["calls"] == 9
+    brief = (workdir / "decision.md").read_text()
+    assert "unclear criteria objection" in brief
+    assert "# Round 2" in brief and "# Final positions" in brief
+    transcript = _json.loads((workdir / "transcript.json").read_text())
+    assert transcript["run_id"] == result["run_id"]
+    assert len(transcript["turns"]) == 9
+    assert {(t["round"], t["seat"]) for t in transcript["turns"]} == {
+        (r, s) for r in (1, 2, 3) for s in "abc"}
+    for turn in transcript["turns"]:
+        assert (workdir / turn["path"]).exists()
+    assert main(["decide", str(workdir), "adopt option A"]) == 0
+    assert _json.loads((workdir / "result.json").read_text())["operator_decision"] == "adopt option A"
+    assert "adopt option A" in (workdir / "decision.md").read_text()

@@ -135,6 +135,38 @@ def queue_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "decide":
+        if len(argv) < 3:
+            print('usage: huddle decide WORKDIR "adopted decision"')
+            return 2
+        workdir = Path(argv[1])
+        decision_text = " ".join(argv[2:])
+        state_path = workdir / "state.json"
+        if not state_path.exists():
+            print(f"error: no run state in {workdir}")
+            return 2
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        saved["operator_decision"] = decision_text
+        state_path.write_text(json.dumps(saved, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        for name in ("result.json", "transcript.json"):
+            path = workdir / name
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["operator_decision"] = decision_text
+                path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        brief = workdir / "decision.md"
+        if brief.exists():
+            text = brief.read_text(encoding="utf-8")
+            marker = "\n# Operator decision\n"
+            if marker in text:
+                text = text[:text.index(marker)]
+            brief.write_text(
+                text.rstrip() + f"{marker}\n{decision_text}\n",
+                encoding="utf-8")
+        print(f"operator decision recorded for run {saved.get('run_id')}")
+        return 0
     if argv and argv[0] == "resume":
         # huddle resume <workdir> [--research X ...] : task comes from state
         workdir = Path(argv[1])

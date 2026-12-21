@@ -832,14 +832,45 @@ def run_roundtable(task, participants, workdir, budget=None, inputs=None,
                 f"## {name}\n{text}" for name, text in responses.items()
             )
 
-        decision = (
-            f"# Decision brief\n\n{task}\n\n# Positions\n\n{positions_listing}\n\n"
-            "# Cross-examination\n\n"
-            + "\n\n".join(f"## {n}\n{t}" for n, t in responses.items())
-            + "\n\n# Next\n\nThe operator decides whether to adopt an "
-            "option; disagreements above are preserved as stated.\n"
-        )
-        (workdir / "decision.md").write_text(decision, encoding="utf-8")
+        # Deterministic transcript from saved turns; no extra model call.
+        turns = []
+        for round_no in range(1, rounds + 1):
+            for name in workers:
+                label = f"round{round_no}-{name}"
+                stage = saved["stages"].get(label)
+                if stage is None:
+                    continue
+                rel = f"turns/{label}.md"
+                turn_path = workdir / rel
+                turn_path.parent.mkdir(parents=True, exist_ok=True)
+                turn_path.write_text(stage["output"], encoding="utf-8")
+                turns.append({"round": round_no, "seat": name, "path": rel})
+        final_listing = listing
+        sections = [f"# Decision brief\n\n{task}",
+                    f"# Final positions\n\n{final_listing}"]
+        for round_no in range(1, rounds + 1):
+            body = "\n\n".join(
+                f"## {t['seat']} ([turn]({t['path']}))\n\n"
+                + saved["stages"][f"round{round_no}-{t['seat']}"]["output"]
+                for t in turns if t["round"] == round_no
+            )
+            sections.append(f"# Round {round_no}\n\n{body}")
+        sections.append(
+            "# Next\n\nThe operator decides whether to adopt an option; "
+            "disagreements above are preserved as stated. Record the "
+            "adopted decision with `huddle decide <workdir> \"...\"`.")
+        (workdir / "decision.md").write_text(
+            "\n\n".join(sections) + "\n", encoding="utf-8")
+        transcript = {
+            "run_id": saved["run_id"], "roster": result.get("roster"),
+            "participants": result["participants"], "turns": turns,
+            "operator_decision": saved.get("operator_decision"),
+        }
+        (workdir / "transcript.json").write_text(
+            json.dumps(transcript, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        result["transcript"] = "transcript.json"
+        result["turns"] = turns
         result["status"] = saved["status"] = "completed"
     except BudgetExceeded as exc:
         result["budget_exceeded"] = str(exc)

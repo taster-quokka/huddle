@@ -124,6 +124,14 @@ with the saved configuration. `result.json` records the roster name,
 participants with seat IDs, run ID, and status for other tools to link
 against. Direct `--roundtable agy,codex,claude` still works.
 
+`decision.md` shows final positions first, then every completed round
+with each seat's full turn and a link to its file under `turns/`, so
+intermediate objections and why positions changed stay readable.
+`transcript.json` lists run ID, roster, participants, and every turn's
+round, seat, and path for other tools. Record the adopted decision
+separately with `huddle decide runs/design "adopt option A"`; it lands
+in `decision.md`, `result.json`, and `transcript.json`.
+
 ## Tests
 
 ```bash
