@@ -60,6 +60,36 @@ write it to `{output}`.
 
 Or use a JSON config — see `examples/config.example.json`.
 
+## Pausing and resuming
+
+A run can stop mid-way and continue later with the same run ID.
+If the reviewer cannot judge without missing material, it answers
+`NEEDS_INPUT: <what is needed>` and the run pauses instead of
+bouncing the task back to the implementer:
+
+```bash
+huddle "compare the draft against the reference cases" \
+  --research agy --implement codex --review claude \
+  --workdir runs/compare
+# result: waiting for input — cases.json   (exit code 1)
+```
+
+`result.json` in the workdir records `"status": "waiting_input"` and
+the requested filename in `needs_input`, so shell scripts can tell a
+pause from a failure. When the file arrives, attach it and resume —
+the original workers and budget are reused automatically, completed
+stages are not re-called, and the call budget keeps counting:
+
+```bash
+huddle resume runs/compare --input cases.json
+# result: reviewer agreed
+# reran from review-1: input attached: cases.json
+```
+
+Editing a saved artifact or `research.md` while paused also works:
+on resume, huddle detects the change, keeps the completed work, and
+re-runs only the stages that read the changed input.
+
 ## Tests
 
 ```bash
