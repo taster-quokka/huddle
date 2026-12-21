@@ -299,3 +299,30 @@ def test_needs_input_waits_then_resumes(tmp_path):
     second = run_pipeline("task", workers, workdir)
     assert second["agreed"] is True
     assert second["calls"] == 4  # only the review re-ran
+
+
+def test_needs_input_resume_with_input_file_same_command(tmp_path):
+    # Same reviewer command throughout: pause -> attach input ->
+    # exactly one more review call -> AGREE, same run ID.
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "test -e shared/source.csv && printf AGREE "
+                "|| printf 'NEEDS_INPUT: source.csv'"
+            ),
+        ),
+    }
+    first = run_pipeline("task", workers, workdir)
+    assert first["status"] == "waiting_input"
+    assert first["calls"] == 3
+
+    source = tmp_path / "source.csv"
+    source.write_text("a,b\n1,2\n")
+    second = run_pipeline("task", workers, workdir, inputs=[source])
+    assert second["agreed"] is True
+    assert second["run_id"] == first["run_id"]
+    assert second["calls"] == 4

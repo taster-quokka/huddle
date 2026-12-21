@@ -281,6 +281,7 @@ def run_pipeline(
     workdir: Path,
     budget: Budget | None = None,
     force_retry_unknown: bool = False,
+    inputs: list[Path] | None = None,
 ) -> dict:
     """research -> implement -> review, looping while the reviewer objects.
 
@@ -305,6 +306,22 @@ def run_pipeline(
             "status": "running", "calls": 0, "stages": {}, "attempt": None,
         }
     state = RunState(task=task, workdir=workdir, calls=saved.get("calls", 0))
+    # Explicit input files (e.g. attached when resuming a NEEDS_INPUT
+    # run) are copied into the workdir and staged for the reviewer
+    # under shared/, with path+hash in the stage cache identity.
+    input_dir = workdir / "inputs"
+    for src in inputs or []:
+        input_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, input_dir / Path(src).name)
+    input_files = [
+        (f, f.name) for f in sorted(input_dir.glob("*")) if f.is_file()
+    ] if input_dir.exists() else []
+    if input_files:
+        saved["inputs"] = [
+            {"path": rel,
+             "sha256": hashlib.sha256(src.read_bytes()).hexdigest()}
+            for src, rel in input_files
+        ]
     (workdir / "task.md").write_text(task, encoding="utf-8")
 
     result: dict = {
@@ -393,7 +410,7 @@ def run_pipeline(
             review = stage(
                 f"review-{round_no}", workers["review"],
                 f"# Task\n{task}\n\n# Implementation report\n{impl}\n\n{REVIEW_RULE}",
-                shared_files=shared,
+                shared_files=shared + input_files,
             )
             (workdir / f"review-{round_no}.md").write_text(review, encoding="utf-8")
             text = review.strip()
