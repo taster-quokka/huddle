@@ -1,0 +1,1 @@
+{"budget":{"max_calls":12,"max_rounds":3,"max_seconds":3600},"workers":{"implement":"codex","research":"agy","review":"claude"}}

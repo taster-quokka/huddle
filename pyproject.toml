@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "huddle"
+version = "0.1.0"
+description = "A tiny conductor for personal AI CLI workers: code decides order, budget, and stopping; AIs only do their role."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["ai", "agents", "orchestration", "cli", "multi-agent"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries",
+]
+
+[project.scripts]
+huddle = "huddle.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

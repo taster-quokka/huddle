@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+
+from .core import Budget, Worker, run_pipeline
+
+# Command templates for common subscription CLIs. Adjust to your install.
+# {brief} = brief file path, {output} = output file path.
+DEFAULT_COMMANDS = {
+    "codex": "codex exec < {brief}",
+    "claude": "claude -p < {brief}",
+    "agy": "agy -p \"$(cat {brief})\"",
+    "mock": "cat {brief}",
+}
+
+# Binary name to look for when auto-detecting installed workers.
+PRESET_BINARIES = {"codex": "codex", "claude": "claude", "agy": "agy"}
+
+
+def detect_workers() -> dict[str, str | None]:
+    """Return preset -> resolved binary path (or None if not installed)."""
+    return {name: shutil.which(binary) for name, binary in PRESET_BINARIES.items()}
+
+
+def load_config(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def summarize(result: dict, workdir: Path) -> str:
+    lines = [
+        f"calls: {result.get('calls', 0)}  "
+        f"time: {result.get('seconds', 0)}s  "
+        f"rounds: {result.get('rounds', 0)}",
+    ]
+    if result.get("agreed"):
+        lines.append("result: reviewer agreed")
+    elif result.get("stalled"):
+        lines.append("result: stopped — same objections twice (no progress)")
+    elif result.get("budget_exceeded"):
+        lines.append(f"result: stopped — {result['budget_exceeded']}")
+    else:
+        lines.append("result: finished without agreement")
+    lines.append(f"artifacts: {workdir}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "detect":
+        found = detect_workers()
+        for name, path in found.items():
+            print(f"{name}: {path or 'not found'}")
+        usable = [n for n, p in found.items() if p]
+        if usable:
+            print(f"\nready to use: {', '.join(usable)}")
+            print(
+                "example: huddle \"your task\" "
+                f"--research {usable[0]} --implement {usable[0]} --review {usable[0]}"
+            )
+        else:
+            print("\nno supported CLI found; install one or pass a command template")
+        return 0
+
+    parser = argparse.ArgumentParser(
+        prog="huddle",
+        description="Conductor for personal AI CLI workers. "
+        "Code decides order, budget, and stopping; AIs only do their role. "
+        "Run `huddle detect` to see installed workers.",
+    )
+    parser.add_argument("task", help="task description")
+    parser.add_argument("--config", type=Path, help="JSON config with workers/budget")
+    parser.add_argument("--workdir", type=Path, default=Path("runs/latest"))
+    parser.add_argument("--research", default="mock", help="worker preset or command")
+    parser.add_argument("--implement", default="mock")
+    parser.add_argument("--review", default="mock")
+    parser.add_argument("--max-calls", type=int, default=12)
+    parser.add_argument("--max-rounds", type=int, default=3)
+    args = parser.parse_args(argv)
+
+    def make_worker(role: str, spec: str) -> Worker:
+        command = DEFAULT_COMMANDS.get(spec, spec)
+        return Worker(name=spec, role=role, command=command)
+
+    workers = {
+        "research": make_worker("research", args.research),
+        "implement": make_worker("implement", args.implement),
+        "review": make_worker("review", args.review),
+    }
+    budget = Budget(max_calls=args.max_calls, max_rounds=args.max_rounds)
+
+    if args.config:
+        cfg = load_config(args.config)
+        for role, spec in cfg.get("workers", {}).items():
+            if isinstance(spec, str):
+                workers[role] = make_worker(role, spec)
+            else:
+                workers[role] = Worker(role=role, **spec)
+        budget = Budget(**{**budget.__dict__, **cfg.get("budget", {})})
+
+    result = run_pipeline(args.task, workers, args.workdir, budget)
+    print(summarize(result, args.workdir))
+    return 0 if result.get("agreed") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
