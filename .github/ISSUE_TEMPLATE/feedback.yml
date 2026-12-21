@@ -1,0 +1,41 @@
+name: Usage feedback
+description: Report what happened when you ran huddle on a real task
+title: "[feedback] "
+labels: ["feedback"]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: Task
+      description: What did you ask huddle to do? (generalize; no private details)
+    validations:
+      required: true
+  - type: input
+    id: workers
+    attributes:
+      label: Workers used
+      placeholder: "research=agy implement=codex review=claude"
+  - type: textarea
+    id: summary
+    attributes:
+      label: Run summary
+      description: Paste the final summary lines (calls, time, rounds, result)
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: Usability verdict
+      options:
+        - usable as-is
+        - usable with workarounds
+        - not usable yet
+    validations:
+      required: true
+  - type: textarea
+    id: friction
+    attributes:
+      label: Friction
+      description: Where did briefs lose information, stop conditions misfire, or output formats break?
+  - type: textarea
+    id: wish
+    attributes:
+      label: One change that would help most
