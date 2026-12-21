@@ -260,7 +260,7 @@ def test_resume_after_implement_saved(tmp_path):
         "research": boom, "implement": boom,
         "review": script_worker("review", "AGREE"),
     }
-    second = run_pipeline("task", resumed_workers, workdir, Budget(max_calls=12))
+    second = run_pipeline("task", resumed_workers, workdir, Budget(max_calls=12), allow_config_change=True)
     assert second["agreed"] is True
     assert second["run_id"] == first["run_id"]
     assert second["calls"] == 3  # budget kept counting; only review called
@@ -281,7 +281,7 @@ def test_unknown_attempt_stops_for_operator(tmp_path):
     result = run_pipeline("task", workers, workdir)
     assert "unknown attempt" in result["worker_failed"]
     assert result["calls"] == 2  # no blind re-call
-    forced = run_pipeline("task", workers, workdir, force_retry_unknown=True)
+    forced = run_pipeline("task", workers, workdir, Budget(max_calls=12), force_retry_unknown=True, allow_config_change=True)
     assert forced["agreed"] is True
 
 
@@ -296,7 +296,7 @@ def test_needs_input_waits_then_resumes(tmp_path):
     assert first["status"] == "waiting_input"
     assert first["needs_input"] == "original CSV missing"
     workers["review"] = script_worker("review", "AGREE")
-    second = run_pipeline("task", workers, workdir)
+    second = run_pipeline("task", workers, workdir, allow_config_change=True)
     assert second["agreed"] is True
     assert second["calls"] == 4  # only the review re-ran
 
@@ -445,3 +445,45 @@ def test_input_resume_reports_rerun_from(tmp_path):
     assert second["agreed"] is True
     assert second["rerun_from"] == "review-1"
     assert second["changed_inputs"] == ["input attached: ref.txt"]
+
+
+def test_resume_reuses_saved_config_and_budget(tmp_path):
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": Worker(
+            name="checker", role="review",
+            command=(
+                "test -e shared/inputs/ref.txt && printf AGREE "
+                "|| printf 'NEEDS_INPUT: ref.txt'"
+            ),
+        ),
+    }
+    first = run_pipeline("task", workers, workdir, Budget(max_calls=4, max_rounds=1))
+    assert first["status"] == "waiting_input"
+    assert first["calls"] == 3
+    ref = tmp_path / "ref.txt"; ref.write_text("reference")
+    # Resume with no workers/budget supplied: saved ones are reused.
+    second = run_pipeline("task", None, workdir, None, inputs=[ref])
+    assert second["agreed"] is True
+    assert second["calls"] == 4
+
+
+def test_resume_rejects_silent_config_change(tmp_path):
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": script_worker("review", "NEEDS_INPUT: ref.txt"),
+    }
+    run_pipeline("task", workers, workdir, Budget(max_calls=4, max_rounds=1))
+    other = dict(workers)
+    other["review"] = script_worker("review", "AGREE")
+    rejected = run_pipeline("task", other, workdir, Budget(max_calls=12))
+    assert rejected["status"] == "config_changed"
+    assert rejected["calls"] == 3  # stopped before any worker call
+    forced = run_pipeline(
+        "task", other, workdir, Budget(max_calls=12), allow_config_change=True
+    )
+    assert forced["agreed"] is True

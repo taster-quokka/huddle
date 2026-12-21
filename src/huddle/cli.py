@@ -171,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-rounds", type=int, default=3)
     parser.add_argument("--input", type=Path, action="append", default=[],
                         help="input file to stage for the reviewer (repeatable)")
+    parser.add_argument("--override-config", action="store_true",
+                        help="allow resuming with different workers/budget than saved")
     parser.add_argument("--force-retry-unknown", action="store_true",
                         help="retry a stage whose previous attempt outcome is unknown")
     args = parser.parse_args(argv)
@@ -195,7 +197,16 @@ def main(argv: list[str] | None = None) -> int:
                 workers[role] = Worker(role=role, **spec)
         budget = Budget(**{**budget.__dict__, **cfg.get("budget", {})})
 
-    result = run_pipeline(args.task, workers, args.workdir, budget, force_retry_unknown=args.force_retry_unknown, inputs=args.input)
+    specified = any(
+        flag in argv for flag in
+        ("--research", "--implement", "--review", "--config",
+         "--max-calls", "--max-rounds")
+    )
+    if not specified and (args.workdir / "state.json").exists():
+        workers_arg, budget_arg = None, None
+    else:
+        workers_arg, budget_arg = workers, budget
+    result = run_pipeline(args.task, workers_arg, args.workdir, budget_arg, force_retry_unknown=args.force_retry_unknown, inputs=args.input, allow_config_change=args.override_config)
     print(summarize(result, args.workdir))
     return 0 if result.get("agreed") else 1
 

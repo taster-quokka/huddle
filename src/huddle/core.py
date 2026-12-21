@@ -285,11 +285,12 @@ def _save_state(workdir: Path, saved: dict, state: RunState) -> None:
 
 def run_pipeline(
     task: str,
-    workers: dict[str, Worker],
+    workers: dict[str, Worker] | None,
     workdir: Path,
     budget: Budget | None = None,
     force_retry_unknown: bool = False,
     inputs: list[Path] | None = None,
+    allow_config_change: bool = False,
 ) -> dict:
     """research -> implement -> review, looping while the reviewer objects.
 
@@ -302,7 +303,6 @@ def run_pipeline(
     instead of blindly re-calling (the external worker may have run);
     pass force_retry_unknown=True to retry it anyway.
     """
-    budget = budget or Budget()
     workdir = workdir.resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     saved = _load_state(workdir, task)
@@ -313,6 +313,60 @@ def run_pipeline(
             "run_id": uuid.uuid4().hex[:12], "task": task,
             "status": "running", "calls": 0, "stages": {}, "attempt": None,
         }
+    # Bind the run to its original worker configuration and budget.
+    # Resuming without explicit settings reuses the saved ones instead
+    # of silently falling back to defaults; explicitly different
+    # settings are rejected unless the operator overrides.
+    def config_of(ws, b):
+        return {
+            "workers": {
+                role: {"name": w.name, "command": w.command,
+                       "timeout_secs": w.timeout_secs, "retries": w.retries}
+                for role, w in ws.items()
+            },
+            "budget": {"max_calls": b.max_calls, "max_seconds": b.max_seconds,
+                       "max_rounds": b.max_rounds},
+        }
+
+    saved_config = saved.get("config")
+    if workers is None and saved_config:
+        workers = {
+            role: Worker(role=role, **spec)
+            for role, spec in saved_config["workers"].items()
+        }
+    if budget is None and saved_config:
+        budget = Budget(**saved_config["budget"])
+    budget = budget or Budget()
+    if workers is None:
+        raise WorkerFailed("no worker configuration supplied or saved")
+    current_config = config_of(workers, budget)
+    def relevant(config):
+        # Workers for completed stages no longer matter; pending
+        # roles and the budget are what a resume must preserve.
+        pending = {
+            role: spec for role, spec in config["workers"].items()
+            if not any(k.startswith(role) for k in saved["stages"])
+            or role == "review"
+        }
+        return {"workers": pending, "budget": config["budget"]}
+
+    if saved_config and saved["stages"] and relevant(current_config) != relevant(saved_config):
+        if not allow_config_change:
+            result = {
+                "task": task, "run_id": saved["run_id"], "rounds": 0,
+                "agreed": False, "status": "config_changed",
+                "calls": saved.get("calls", 0), "seconds": 0.0,
+                "worker_failed": (
+                    "worker configuration or budget differs from the "
+                    "paused run; resume with the original settings or "
+                    "pass --override-config to change them explicitly"
+                ),
+            }
+            (workdir / "result.json").write_text(
+                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            return result
+    saved["config"] = current_config
     state = RunState(task=task, workdir=workdir, calls=saved.get("calls", 0))
     # Explicit input files (e.g. attached when resuming a NEEDS_INPUT
     # run) are copied into the workdir and staged for the reviewer
