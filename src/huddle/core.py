@@ -109,8 +109,15 @@ def call_worker(
     # Cache: identical brief + command never spends quota twice, but a
     # hit is only valid while the artifacts that call produced still
     # exist unchanged. A deleted artifact forces a real rerun.
+    # Shared input files are part of the call's identity: if their
+    # content changed, a cached verdict about the old content is stale.
+    shared_fingerprint = "\0".join(
+        f"{src.name}:{hashlib.sha256(src.read_bytes()).hexdigest()}"
+        for src in sorted(shared_files or [], key=lambda f: f.name)
+        if src.is_file()
+    )
     cache_key = hashlib.sha256(
-        (worker.command + "\0" + brief).encode("utf-8")
+        (worker.command + "\0" + brief + "\0" + shared_fingerprint).encode("utf-8")
     ).hexdigest()
     cache_path = state.workdir / ".cache" / f"{cache_key}.json"
     if cache_path.exists():

@@ -112,3 +112,30 @@ def test_cache_invalidated_when_artifact_deleted(tmp_path):
     second = run_pipeline("task", workers, workdir)
     assert second["calls"] >= 1  # implement reran instead of cache replay
     assert artifact.exists()
+
+
+def test_review_cache_invalidated_when_shared_file_changes(tmp_path):
+    # Same implementation report, different artifact content: the
+    # reviewer's cached AGREE about the old content must not replay.
+    state = tmp_path / "content.txt"
+    state.write_text("valid")
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": Worker(
+            name="maker", role="implement",
+            command=f"cp {state} sample.txt; printf 'Report generated'",
+        ),
+        "review": Worker(
+            name="checker", role="review",
+            command="grep -qx valid shared/sample.txt && printf AGREE || printf 'problem: bad content'",
+        ),
+    }
+    workdir = tmp_path / "run"
+    first = run_pipeline("task", workers, workdir, Budget(max_rounds=1))
+    assert first["agreed"] is True
+    workers["implement"] = Worker(
+        name="maker", role="implement",
+        command="printf changed > sample.txt; printf 'Report generated'",
+    )
+    second = run_pipeline("task", workers, workdir, Budget(max_rounds=1))
+    assert second["agreed"] is False
