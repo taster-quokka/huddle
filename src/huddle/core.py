@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import uuid
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -244,9 +245,34 @@ def call_worker(
 
 REVIEW_RULE = (
     "Review rule: if you agree, reply with exactly one line: AGREE. "
+    "If you cannot judge without missing material or a human decision, "
+    "reply with one line starting 'NEEDS_INPUT:' naming what is needed. "
     "Otherwise list only concrete problems, each with evidence. "
     "Do not restate or summarize the work."
 )
+
+
+def _load_state(workdir: Path, task: str) -> dict:
+    path = workdir / "state.json"
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved.get("task") == task:
+            return saved
+    return {
+        "run_id": uuid.uuid4().hex[:12],
+        "task": task,
+        "status": "running",
+        "calls": 0,
+        "stages": {},
+        "attempt": None,
+    }
+
+
+def _save_state(workdir: Path, saved: dict, state: RunState) -> None:
+    saved["calls"] = state.calls
+    (workdir / "state.json").write_text(
+        json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
 
 def run_pipeline(
@@ -254,27 +280,77 @@ def run_pipeline(
     workers: dict[str, Worker],
     workdir: Path,
     budget: Budget | None = None,
+    force_retry_unknown: bool = False,
 ) -> dict:
     """research -> implement -> review, looping while the reviewer objects.
 
-    workers must contain roles: research, implement, review.
-    Returns a summary dict; all artifacts stay in workdir.
+    State is persisted after every stage (state.json: run_id, completed
+    stages with outputs and artifact fingerprints, call count). Calling
+    again with the same workdir and task resumes: completed stages are
+    skipped without spending calls, and the budget keeps counting from
+    where it left off. If a previous process died mid-call, the attempt
+    is marked unknown and the run stops for an operator decision
+    instead of blindly re-calling (the external worker may have run);
+    pass force_retry_unknown=True to retry it anyway.
     """
     budget = budget or Budget()
     workdir = workdir.resolve()
     workdir.mkdir(parents=True, exist_ok=True)
-    state = RunState(task=task, workdir=workdir)
+    saved = _load_state(workdir, task)
+    if saved.get("status") in ("agreed", "stalled"):
+        # A finished run re-invoked in the same workdir is a new run
+        # (cache still applies); only unfinished runs resume.
+        saved = {
+            "run_id": uuid.uuid4().hex[:12], "task": task,
+            "status": "running", "calls": 0, "stages": {}, "attempt": None,
+        }
+    state = RunState(task=task, workdir=workdir, calls=saved.get("calls", 0))
     (workdir / "task.md").write_text(task, encoding="utf-8")
 
-    result: dict = {"task": task, "rounds": 0, "agreed": False}
+    result: dict = {
+        "task": task, "run_id": saved["run_id"], "rounds": 0, "agreed": False,
+    }
+
+    def stage(label, worker, brief, **kwargs):
+        done = saved["stages"].get(label)
+        if done is not None:
+            current = {
+                k: v for k, v in _snapshot(role_dir(workdir, label)).items()
+                if Path(k).parts[0] != "shared"
+            }
+            if current == done.get("artifacts", {}):
+                return done["output"]
+            del saved["stages"][label]  # artifacts changed: rerun stage
+        if saved.get("attempt") == label and not force_retry_unknown:
+            raise WorkerFailed(
+                f"unknown attempt at {label}: previous process ended "
+                "mid-call; check the worker, then resume with "
+                "force_retry_unknown"
+            )
+        saved["attempt"] = label
+        _save_state(workdir, saved, state)
+        try:
+            output = call_worker(worker, brief, state, budget, label, **kwargs)
+        except (BudgetExceeded, WorkerFailed):
+            # A clean failure is known; only a process death leaves the
+            # attempt marker behind.
+            saved["attempt"] = None
+            _save_state(workdir, saved, state)
+            raise
+        artifacts = {
+            k: v for k, v in _snapshot(role_dir(workdir, label)).items()
+            if Path(k).parts[0] != "shared"
+        }
+        saved["stages"][label] = {"output": output, "artifacts": artifacts}
+        saved["attempt"] = None
+        _save_state(workdir, saved, state)
+        return output
+
     try:
-        research = call_worker(
-            workers["research"],
+        research = stage(
+            "research", workers["research"],
             f"# Task\n{task}\n\nResearch only. Return findings, options, "
             "and risks. Do not implement.",
-            state,
-            budget,
-            "research",
         )
         (workdir / "research.md").write_text(research, encoding="utf-8")
 
@@ -282,9 +358,7 @@ def run_pipeline(
         prev_artifacts: list[tuple[Path, str]] = []
         for round_no in range(1, budget.max_rounds + 1):
             result["rounds"] = round_no
-            brief = (
-                f"# Task\n{task}\n\n# Research\n{research}\n"
-            )
+            brief = f"# Task\n{task}\n\n# Research\n{research}\n"
             if feedback:
                 brief += f"\n# Reviewer objections to address\n{feedback}\n"
             if prev_artifacts:
@@ -297,8 +371,8 @@ def run_pipeline(
                     "files intact.\n"
                 )
             brief += "\nImplement the task. Report what you changed and how you verified it."
-            impl = call_worker(
-                workers["implement"], brief, state, budget, f"implement-{round_no}",
+            impl = stage(
+                f"implement-{round_no}", workers["implement"], brief,
                 seed_files=prev_artifacts or None,
             )
             (workdir / "implementation.md").write_text(impl, encoding="utf-8")
@@ -311,37 +385,56 @@ def run_pipeline(
                 and "shared" not in f.relative_to(impl_dir).parts
             ]
             result["shared_to_review"] = [
-                {
-                    "path": rel,
-                    "sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
-                }
+                {"path": rel,
+                 "sha256": hashlib.sha256(src.read_bytes()).hexdigest()}
                 for src, rel in shared
             ]
             prev_artifacts = shared
-            review = call_worker(
-                workers["review"],
+            review = stage(
+                f"review-{round_no}", workers["review"],
                 f"# Task\n{task}\n\n# Implementation report\n{impl}\n\n{REVIEW_RULE}",
-                state,
-                budget,
-                f"review-{round_no}",
                 shared_files=shared,
             )
             (workdir / f"review-{round_no}.md").write_text(review, encoding="utf-8")
-            if review.strip() == "AGREE":
+            text = review.strip()
+            if text == "AGREE":
                 result["agreed"] = True
+                saved["status"] = "agreed"
                 break
-            if review.strip() == feedback.strip():
-                # Same objections twice: no progress, stop instead of burning budget.
+            if text.startswith("NEEDS_INPUT:"):
+                # Waiting on material or a human decision: stop here.
+                # The stage is not kept as completed, so resuming after
+                # the input arrives re-runs the review.
+                result["status"] = "waiting_input"
+                result["needs_input"] = text[len("NEEDS_INPUT:"):].strip()
+                saved["status"] = "waiting_input"
+                saved["needs_input"] = result["needs_input"]
+                del saved["stages"][f"review-{round_no}"]
+                break
+            if text.startswith("REVISE:"):
+                text = text[len("REVISE:"):].strip()
+            if text == feedback.strip():
                 result["stalled"] = True
+                saved["status"] = "stalled"
                 break
-            feedback = review
+            feedback = text
     except BudgetExceeded as exc:
         result["budget_exceeded"] = str(exc)
+        saved["status"] = "budget_exceeded"
     except WorkerFailed as exc:
         result["worker_failed"] = str(exc)
+        saved["status"] = (
+            "unknown_attempt" if "unknown attempt" in str(exc) else "worker_failed"
+        )
 
+    if saved.get("status") in ("running", "budget_exceeded", "worker_failed") and not (
+        result.get("budget_exceeded") or result.get("worker_failed")
+    ):
+        saved["status"] = "finished"
+    result["status"] = saved.get("status", "running")
     result["calls"] = state.calls
     result["seconds"] = round(time.time() - state.started_at, 1)
+    _save_state(workdir, saved, state)
     (workdir / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
     )

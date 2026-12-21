@@ -39,6 +39,8 @@ def summarize(result: dict, workdir: Path) -> str:
     ]
     if result.get("agreed"):
         lines.append("result: reviewer agreed")
+    elif result.get("status") == "waiting_input":
+        lines.append(f"result: waiting for input — {result.get('needs_input', '')}")
     elif result.get("stalled"):
         lines.append("result: stopped — same objections twice (no progress)")
     elif result.get("worker_failed"):
@@ -126,6 +128,11 @@ def queue_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "resume":
+        # huddle resume <workdir> [--research X ...] : task comes from state
+        workdir = Path(argv[1])
+        task = json.loads((workdir / "state.json").read_text(encoding="utf-8"))["task"]
+        return main([task, "--workdir", str(workdir), *argv[2:]])
     if argv and argv[0] == "queue":
         return queue_main(argv[1:])
     if argv and argv[0] == "detect":
@@ -157,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review", default="mock")
     parser.add_argument("--max-calls", type=int, default=12)
     parser.add_argument("--max-rounds", type=int, default=3)
+    parser.add_argument("--force-retry-unknown", action="store_true",
+                        help="retry a stage whose previous attempt outcome is unknown")
     args = parser.parse_args(argv)
 
     def make_worker(role: str, spec: str) -> Worker:
@@ -179,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                 workers[role] = Worker(role=role, **spec)
         budget = Budget(**{**budget.__dict__, **cfg.get("budget", {})})
 
-    result = run_pipeline(args.task, workers, args.workdir, budget)
+    result = run_pipeline(args.task, workers, args.workdir, budget, force_retry_unknown=args.force_retry_unknown)
     print(summarize(result, args.workdir))
     return 0 if result.get("agreed") else 1
 

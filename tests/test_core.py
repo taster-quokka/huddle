@@ -240,3 +240,62 @@ def test_deletion_propagates_in_reused_workdir(tmp_path):
     assert (workdir / "roles" / "implement-1" / "obsolete.txt").exists()
     paths = {e["path"] for e in second["shared_to_review"]}
     assert "obsolete.txt" not in paths
+
+
+def test_resume_after_implement_saved(tmp_path):
+    # Acceptance: stop after implement is saved, resume in a new
+    # process, research+implement are not re-called, review runs once.
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": script_worker("review", "AGREE"),
+    }
+    first = run_pipeline("task", workers, workdir, Budget(max_calls=2))
+    assert "budget_exceeded" in first
+    assert first["calls"] == 2
+
+    boom = Worker(name="boom", role="x", command="false", retries=0)
+    resumed_workers = {
+        "research": boom, "implement": boom,
+        "review": script_worker("review", "AGREE"),
+    }
+    second = run_pipeline("task", resumed_workers, workdir, Budget(max_calls=12))
+    assert second["agreed"] is True
+    assert second["run_id"] == first["run_id"]
+    assert second["calls"] == 3  # budget kept counting; only review called
+
+
+def test_unknown_attempt_stops_for_operator(tmp_path):
+    import json as _json
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": script_worker("review", "AGREE"),
+    }
+    run_pipeline("task", workers, workdir, Budget(max_calls=2))
+    state = _json.loads((workdir / "state.json").read_text())
+    state["attempt"] = "review-1"  # process died mid-call
+    (workdir / "state.json").write_text(_json.dumps(state))
+    result = run_pipeline("task", workers, workdir)
+    assert "unknown attempt" in result["worker_failed"]
+    assert result["calls"] == 2  # no blind re-call
+    forced = run_pipeline("task", workers, workdir, force_retry_unknown=True)
+    assert forced["agreed"] is True
+
+
+def test_needs_input_waits_then_resumes(tmp_path):
+    workdir = tmp_path / "run"
+    workers = {
+        "research": script_worker("research", "findings"),
+        "implement": script_worker("implement", "done"),
+        "review": script_worker("review", "NEEDS_INPUT: original CSV missing"),
+    }
+    first = run_pipeline("task", workers, workdir)
+    assert first["status"] == "waiting_input"
+    assert first["needs_input"] == "original CSV missing"
+    workers["review"] = script_worker("review", "AGREE")
+    second = run_pipeline("task", workers, workdir)
+    assert second["agreed"] is True
+    assert second["calls"] == 4  # only the review re-ran
