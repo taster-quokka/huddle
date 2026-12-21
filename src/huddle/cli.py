@@ -223,12 +223,19 @@ def main(argv: list[str] | None = None) -> int:
     elif args.roundtable or (not specified and saved_mode == "roundtable"):
         participants = None
         if args.roundtable:
-            participants = [
-                make_worker(name.strip(), name.strip())
-                for name in args.roundtable.split(",") if name.strip()
-            ]
-            for participant in participants:
-                participant.name = participant.role
+            # Repeated presets get distinct seat IDs (mock, mock-2, ...)
+            # so each seat keeps its own turn and artifacts.
+            seats: dict[str, int] = {}
+            participants = []
+            for raw in args.roundtable.split(","):
+                spec = raw.strip()
+                if not spec:
+                    continue
+                seats[spec] = seats.get(spec, 0) + 1
+                seat = spec if seats[spec] == 1 else f"{spec}-{seats[spec]}"
+                participant = make_worker(seat, spec)
+                participant.name = seat
+                participants.append(participant)
         result = run_roundtable(
             args.task, participants, args.workdir,
             budget if specified else None, **common,

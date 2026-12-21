@@ -536,3 +536,14 @@ def test_roundtable_two_rounds_six_calls(tmp_path):
         brief = (tmp_path / "run" / "roles" / f"round2-{name}" / "brief.md").read_text()
         for proposal in ("alpha proposal", "beta proposal", "gamma proposal"):
             assert proposal in brief
+
+
+def test_roundtable_duplicate_names_get_distinct_seats(tmp_path):
+    from huddle.core import run_roundtable
+    participants = [
+        Worker(name=f"mock{'' if i == 0 else f'-{i + 1}'}", role="mock",
+               command="cat {brief}")
+        for i in range(3)
+    ]
+    result = run_roundtable("pick", participants, tmp_path / "run")
+    assert result["calls"] == 6

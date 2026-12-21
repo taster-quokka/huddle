@@ -133,7 +133,8 @@ def call_worker(
            if src.is_file()]
     )
     cache_key = hashlib.sha256(
-        (worker.command + "\0" + brief + "\0" + shared_fingerprint).encode("utf-8")
+        (worker.name + "\0" + worker.command + "\0" + brief
+         + "\0" + shared_fingerprint).encode("utf-8")
     ).hexdigest()
     cache_path = state.workdir / ".cache" / f"{cache_key}.json"
     if cache_path.exists():
