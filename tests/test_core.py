@@ -687,3 +687,39 @@ def test_concurrent_resume_is_busy(tmp_path):
     import json as _json
     result = _json.loads((workdir / "result.json").read_text())
     assert result["calls"] == 1  # busy attempt made no call
+
+
+def test_chat_mentions_topic_change_and_budget(tmp_path):
+    import json as _json
+    from huddle.cli import main
+    config = tmp_path / "config.json"
+    config.write_text(_json.dumps({"rosters": {"crew": {
+        "max_calls": 4,
+        "participants": [
+            {"id": "a", "worker": "printf A"},
+            {"id": "b", "worker": "printf B"},
+        ],
+    }}}))
+    workdir = tmp_path / "chat"
+    # Mention calls only that seat.
+    assert main(["hi @a", "--chat", "--roster", "crew",
+                 "--config", str(config), "--workdir", str(workdir)]) == 0
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["calls"] == 1
+    assert [r["seat"] for r in result["replies"]] == ["a"]
+    # Topic change + @all calls everyone, saved participants reused.
+    assert main(["new topic, lunch? @all", "--chat",
+                 "--workdir", str(workdir)]) == 0
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["calls"] == 3
+    assert [r["seat"] for r in result["replies"]] == ["a", "b"]
+    # Unknown mention: zero calls.
+    assert main(["@nobody hi", "--chat", "--workdir", str(workdir)]) == 1
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["calls"] == 3
+    # Budget cap enforced across the session.
+    assert main(["again @all", "--chat", "--workdir", str(workdir)]) == 1
+    result = _json.loads((workdir / "result.json").read_text())
+    assert result["status"] == "budget_exceeded"
+    assert result["calls"] == 4
+    assert "new topic" in (workdir / "chat.md").read_text()

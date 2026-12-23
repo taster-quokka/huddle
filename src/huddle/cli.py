@@ -6,7 +6,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from .core import Budget, Worker, run_pipeline, run_roundtable, run_single
+from .core import (Budget, Worker, run_chat, run_pipeline,
+                   run_roundtable, run_single)
 from .queue import add_task, claim_next, complete_task, default_queue_path, load_queue
 
 # Command templates for common subscription CLIs. Adjust to your install.
@@ -41,6 +42,8 @@ def summarize(result: dict, workdir: Path) -> str:
         lines.append("result: reviewer agreed")
     elif result.get("status") == "completed":
         lines.append("result: completed")
+    elif result.get("status") == "open":
+        lines.append("result: chat open — send the next message to continue")
     elif result.get("status") == "waiting_input":
         lines.append(f"result: waiting for input — {result.get('needs_input', '')}")
     elif result.get("status") == "busy":
@@ -203,6 +206,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worker", help="single-worker mode: one preset or command")
     parser.add_argument("--roundtable", help="peer roundtable: comma-separated presets/commands")
     parser.add_argument("--roster", help="named participant roster from config")
+    parser.add_argument("--chat", nargs="?", const="", default=None,
+                        help="free-form group chat; optional comma-separated "
+                             "participants, or use --roster / saved chat")
+    parser.add_argument("--context-turns", type=int, default=6,
+                        help="chat: recent turns each worker sees")
     parser.add_argument("--dry-run", action="store_true",
                         help="show participants, rounds, and call limit without calling")
     parser.add_argument("--research", default="mock", help="worker preset or command")
@@ -254,7 +262,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run and not args.roster:
         # Preview guarantee: zero worker calls, no run-state changes,
         # for every mode.
-        if args.worker:
+        if args.chat is not None:
+            print("mode: chat")
+            for raw in (args.chat or "").split(","):
+                if raw.strip():
+                    print(f"  {raw.strip()}: {make_worker(raw.strip(), raw.strip()).command}")
+        elif args.worker:
             print(f"mode: single\n  worker: {make_worker('worker', args.worker).command}")
         elif args.roundtable:
             print("mode: roundtable")
@@ -316,9 +329,35 @@ def main(argv: list[str] | None = None) -> int:
         print(f"rounds: {rounds}  max calls: {roster_budget.max_calls}")
         if args.dry_run:
             return 0
-        result = run_roundtable(
-            args.task, participants, args.workdir, roster_budget,
-            rounds=rounds, roster_name=args.roster, **common,
+        if args.chat is not None:
+            result = run_chat(
+                args.task, participants, args.workdir, roster_budget,
+                context_turns=args.context_turns,
+                roster_name=args.roster, **common,
+            )
+        else:
+            result = run_roundtable(
+                args.task, participants, args.workdir, roster_budget,
+                rounds=rounds, roster_name=args.roster, **common,
+            )
+    elif args.chat is not None:
+        participants = None
+        if args.chat:
+            seats = {}
+            participants = []
+            for raw in args.chat.split(","):
+                spec = raw.strip()
+                if not spec:
+                    continue
+                seats[spec] = seats.get(spec, 0) + 1
+                seat = spec if seats[spec] == 1 else f"{spec}-{seats[spec]}"
+                participant = make_worker(seat, spec)
+                participant.name = seat
+                participants.append(participant)
+        budget_arg = budget if ("--max-calls" in argv or participants) else None
+        result = run_chat(
+            args.task, participants, args.workdir, budget_arg,
+            context_turns=args.context_turns, **common,
         )
     elif args.roundtable or (not specified and saved_mode == "roundtable"):
         participants = None
@@ -346,8 +385,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             workers_arg, budget_arg = workers, budget
         result = run_pipeline(args.task, workers_arg, args.workdir, budget_arg, **common)
+    for reply in result.get("replies", []):
+        print(f"{reply['seat']}: {reply['text']}")
     print(summarize(result, args.workdir))
-    return 0 if result.get("agreed") or result.get("status") == "completed" else 1
+    return 0 if result.get("agreed") or result.get("status") in (
+        "completed", "open") else 1
 
 
 if __name__ == "__main__":

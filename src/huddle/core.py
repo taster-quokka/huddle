@@ -911,3 +911,96 @@ def _with_workdir_lock(impl):
 run_pipeline = _with_workdir_lock(_run_pipeline_impl)
 run_single = _with_workdir_lock(_run_single_impl)
 run_roundtable = _with_workdir_lock(_run_roundtable_impl)
+
+
+def _run_chat_impl(message, participants, workdir, budget=None, inputs=None,
+                   force_retry_unknown=False, allow_config_change=False,
+                   context_turns=6, roster_name=None):
+    """Free-form group chat with the same budget/record discipline.
+
+    Each invocation is one human turn. @seat mentions call only those
+    seats; @all/@전체 (or no mention) calls everyone once. Workers see
+    only the most recent context_turns turns, never the whole history,
+    so a long chat does not re-bill the full transcript every turn.
+    The topic can change any turn; the human steers. Worker @mentions
+    are recorded but do not auto-call, keeping spend under the cap.
+    """
+    import re as _re
+    workdir = workdir.resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    state_path = workdir / "state.json"
+    saved = (json.loads(state_path.read_text(encoding="utf-8"))
+             if state_path.exists() else {})
+    if saved.get("mode") != "chat":
+        saved = {"run_id": uuid.uuid4().hex[:12], "task": message,
+                 "status": "open", "calls": 0, "stages": {}, "attempt": None}
+    saved["mode"] = "chat"
+    workers = ({w.name: w for w in participants}
+               if participants is not None else None)
+    workers, budget, error = _bind_config(
+        saved, workers, budget, allow_config_change, workdir, message)
+    if error:
+        return error
+    if roster_name:
+        saved["roster"] = roster_name
+    mentions = _re.findall(r"@([\w\-]+)", message)
+    everyone = {"all", "everyone", "전체", "모두"}
+    unknown = [m for m in mentions if m not in workers and m not in everyone]
+    result = {"task": message, "run_id": saved["run_id"], "rounds": 0,
+              "agreed": False, "mode": "chat",
+              "roster": saved.get("roster"),
+              "participants": [{"seat": n, "worker": w.name,
+                                "command": w.command}
+                               for n, w in workers.items()],
+              "max_calls": budget.max_calls}
+    state = RunState(task=message, workdir=workdir,
+                     calls=saved.get("calls", 0))
+    if unknown:
+        result["status"] = "error"
+        result["worker_failed"] = (
+            f"unknown mention(s): {', '.join('@' + u for u in unknown)}; "
+            f"seats are {', '.join(workers)}")
+        return _finish(saved, state, result)
+    called = [m for m in mentions if m in workers]
+    if not called or everyone.intersection(mentions):
+        called = list(workers)
+    turns = saved.setdefault("chat_turns", [])
+    turns.append({"speaker": "human", "text": message})
+    _save_state(workdir, saved, state)
+    replies = []
+    try:
+        for seat in called:
+            recent = turns[-context_turns:]
+            history = "\n\n".join(
+                f"{t['speaker']}: {t['text']}" for t in recent)
+            brief = (
+                f"# Group chat\nYou are {seat}. Participants: "
+                f"{', '.join(workers)}.\n\n# Recent conversation\n{history}"
+                "\n\nReply to the latest human message as yourself, "
+                "concisely. The topic may have changed; follow the human."
+            )
+            label = f"chat-{len(turns)}-{seat}"
+            output, done = _run_stage(
+                saved, state, budget, label, workers[seat], brief,
+                force_retry_unknown,
+                shared_files=_input_files(workdir, inputs))
+            turns.append({"speaker": seat, "text": output})
+            replies.append({"seat": seat, "text": output})
+            _save_state(workdir, saved, state)
+        result["status"] = saved["status"] = "open"
+    except BudgetExceeded as exc:
+        result["budget_exceeded"] = str(exc)
+        result["status"] = saved["status"] = "budget_exceeded"
+    except WorkerFailed as exc:
+        result["worker_failed"] = str(exc)
+        result["status"] = saved["status"] = "worker_failed"
+    result["replies"] = replies
+    result["turns"] = turns
+    (workdir / "chat.md").write_text(
+        "# Chat\n\n" + "\n\n".join(
+            f"**{t['speaker']}**: {t['text']}" for t in turns) + "\n",
+        encoding="utf-8")
+    return _finish(saved, state, result)
+
+
+run_chat = _with_workdir_lock(_run_chat_impl)

@@ -132,6 +132,25 @@ round, seat, and path for other tools. Record the adopted decision
 separately with `huddle decide runs/design "adopt option A"`; it lands
 in `decision.md`, `result.json`, and `transcript.json`.
 
+## Free-form chat
+
+Not every conversation is a procedure or a fixed agenda. Chat mode is
+a group conversation you steer turn by turn — change the topic any
+time, call one seat with `@seat`, or everyone with `@all` / `@전체`
+(no mention also calls everyone once):
+
+```bash
+huddle "hey @claude-seat, what do you think of this name?" --chat --roster mixed-review --workdir runs/chat1
+huddle "forget that — lunch ideas? @전체" --chat --workdir runs/chat1
+```
+
+Direct participants work too: `--chat agy,codex,claude`. The budget
+cap covers the whole session, each worker sees only the most recent
+turns (`--context-turns`, default 6) instead of re-reading the full
+history, unknown mentions fail with zero calls, and the transcript
+lands in `chat.md` with replies in `result.json`. Worker @mentions
+are recorded but do not auto-call anyone, so spend stays capped.
+
 ## Tests
 
 ```bash
